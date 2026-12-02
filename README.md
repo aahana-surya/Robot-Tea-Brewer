@@ -165,6 +165,48 @@ The wrist orientation is no longer set here: `grasp` straightens it and rolls it
 from the pregrasp roll after lifting the bag (`-p carry_wrist:=false` to skip, `carry_pitch`,
 `carry_roll_delta` to change), and `steep_tea` keeps it as it finds it.
 
+### Run the whole pipeline with one script
+`tools/run_pipeline.sh` starts the nodes in order from a single terminal, so you don't
+need one terminal per node: head + gripper `yolo_world_localizer` and `head_scan` (block)
+-> `pregrasp` -> `grasp` -> `head_scan` (cup) -> `steep_tea`. It waits for each stage to
+report success before starting the next one.
+
+Prerequisites: build the package (`colcon build --packages-select robot_tea_brewer` from
+`~/ros2_ws`) and start the simulator or the robot driver + cameras yourself first (see
+above). Make sure no old copies of these nodes are still running.
+
+```bash
+~/ros2_ws/src/Robot-Tea-Brewer/tools/run_pipeline.sh [flags]
+```
+
+| Flag | Effect |
+|---|---|
+| `--real` | Real-robot settings: `platform:=robot` on the localizers, `use_sim_time:=false` on `pregrasp`, `grasp`, `steep_tea` |
+| `--until STAGE` | Stop after `scan`, `pregrasp`, `grasp` or `steep` (default: `steep`, i.e. everything) |
+| `--show` | Open the OpenCV detection windows of the localizers |
+| `--help` | Print usage |
+
+Examples:
+```bash
+./run_pipeline.sh                          # full run in the simulator
+./run_pipeline.sh --real                   # full run on the robot
+./run_pipeline.sh --until grasp            # test everything except steeping
+./run_pipeline.sh --real --show --until pregrasp
+```
+
+Output from each node is shown with a `[node]` prefix and also saved to
+`~/ros2_ws/log/pipeline/<timestamp>/<node>.log`. A successful run ends with
+`### PIPELINE COMPLETE`; if a stage aborts, times out or its node dies, the script prints
+`### PIPELINE FAILED at stage: ...` with the log to check and shuts everything down.
+Ctrl+C also stops all nodes.
+
+Notes:
+- `pregrasp` is kept running during `grasp`, because `grasp` reads the latched
+  `pregrasp/target` it publishes. For that reason there is no way to start from `grasp`;
+  run the later nodes by hand if you only want to test them.
+- Stage timeouts (180 s for the scans, 300 s for the motion stages) are set in the
+  `wait_for` calls in the script.
+
 ### Code layout
 `stretch_motion.py` holds the shared motion code (`StretchMotion`, `TargetSampler`,
 `plan_hover`); `pregrasp.py`, `grasp.py` and `steep_tea.py` are thin scripts on top of it.
