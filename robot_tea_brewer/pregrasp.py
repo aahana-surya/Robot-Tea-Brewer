@@ -55,8 +55,10 @@ class Pregrasp(Node):
         d('hover', 0.10)         # m above the object (top)
         d('wrist_roll', 1.57)    # top: fingers close along base y
         d('standoff', obj['standoff'])   # m short of the object along the arm (side)
-        d('side_z', obj['side_z'])       # m above the object centre (side)
-        d('samples', 10)
+        # m above the object centre (side). Defaults to the height `grasp` will close at
+        # (grasp_depth below the top), so grasp only has to extend, not move the lift.
+        d('side_z', obj['obj_height'] / 2 - obj['grasp_depth'])
+        d('samples', 5)
         d('execute', True)
         d('refine', True)                       # re-measure with the gripper camera
         d('refine_topic', 'gripper/' + obj['topic'])

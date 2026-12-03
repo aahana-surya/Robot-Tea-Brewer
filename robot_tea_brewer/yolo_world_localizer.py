@@ -335,7 +335,15 @@ class YoloWorldLocalizer(Node):
         if now - self.last_log.get((key, kind), -1e9) < every:
             return
         self.last_log[(key, kind)] = now
-        getattr(self.get_logger(), level)(text)
+        # one call site per level: rclpy remembers the severity of each call site and
+        # raises 'Logger severity cannot be changed between calls' if it changes
+        logger = self.get_logger()
+        if level == 'warn':
+            logger.warning(text)
+        elif level == 'error':
+            logger.error(text)
+        else:
+            logger.info(text)
 
     def on_color(self, msg):
         now = self.get_clock().now().nanoseconds * 1e-9

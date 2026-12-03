@@ -3,10 +3,15 @@
 Default target: the orange block published by yolo_world_localizer on
 `orange_block/position`. Override with `-p target_topic:=<topic>`.
 
-It does NOT stop at the first detection: YOLO-World sometimes gives the wrong
-label (e.g. the paper cup reported as the milk pitcher when the pitcher itself is
-not in view), and stopping there would leave the head looking at the wrong
-object. Instead it
+By default (`full_sweep:=false`) it stops at the first detection made from an
+image taken while the head was standing still at a waypoint, and leaves the head
+pointed there (pointing it back if the detection arrives after the head moved on).
+Detections from images taken while the head was moving are ignored.
+
+That is fast but trusts a single detection, and YOLO-World sometimes gives the
+wrong label (e.g. the paper cup reported as the milk pitcher when the pitcher
+itself is not in view); `exclude_topics` and `min_hits` are not used in this
+mode. With `-p full_sweep:=true` it is more robust; it
   1. visits every waypoint and waits there until the localizer has finished
      `looks` detection cycles on images taken after the head stopped (counted on
      its annotated image, published once per cycle with the camera image's stamp;
@@ -21,9 +26,7 @@ object. Instead it
   4. picks the group with the most detections (at least `min_hits`) and points
      the head back at the waypoint that saw it most often.
 Then it logs 'Target localized ...' (tools/run_pipeline.sh waits for that), or
-'Scan finished, target not found.'
-
-`-p full_sweep:=false` restores the old behaviour (stop at the first detection).
+'Scan finished, target not found.' Both modes end with these messages.
 """
 import time
 
@@ -59,16 +62,16 @@ class HeadScan(Node):
         d = self.declare_parameter
         d('target_topic', 'orange_block/position')
         d('action_name', '/stretch_controller/follow_joint_trajectory')
-        d('pan_center', -1.1)       # rad; 0 = straight ahead, negative = right (table side)
-        d('pan_range', 0.5)         # sweep +/- this much
-        d('pan_steps', 5)
+        d('pan_center', -1.57)       # rad; 0 = straight ahead, negative = right (table side)
+        d('pan_range', 0.7)         # sweep +/- this much
+        d('pan_steps', 7)
         d('tilts', [-0.8, -1.0])    # rad; more negative = looks further down
         d('move_time', 2.0)         # s per move
         d('dwell', 3.0)             # s per waypoint when no annotated images arrive
         d('annotated_topic', 'yolo_world/annotated_image')   # one per localizer cycle
         d('looks', 2)               # localizer cycles per waypoint
         d('max_dwell', 30.0)        # s, give up waiting for `looks` cycles
-        d('full_sweep', True)       # False: stop at the first detection (old behaviour)
+        d('full_sweep', False)      # True: visit every waypoint, then pick the best group
         d('cluster_radius', 0.05)   # m, detections closer than this are the same object
         d('min_hits', 2)            # detections a group needs to count as the target
         # other localizer topics whose objects can be mistaken for the target
@@ -119,13 +122,29 @@ class HeadScan(Node):
     def on_target(self, msg):
         if self.done:
             return
-        if not self.full_sweep:
-            self.finish(f'Target localized - stopping scan ({self.target}).')
-            return
         idx = self.window_of(self.stamp_s(msg))
         if idx is None:
             return              # image taken while the head was moving
-        self.hits.append((np.array([msg.point.x, msg.point.y, msg.point.z]), idx))
+        xyz = np.array([msg.point.x, msg.point.y, msg.point.z])
+        if self.full_sweep:
+            self.hits.append((xyz, idx))
+        else:
+            self.stop_at_first(xyz, idx)
+
+    def stop_at_first(self, xyz, idx):
+        self.done = True        # no further waypoints / detections
+        self.cancel_dwell_timer()
+        text = (f'Target localized at {np.round(xyz, 3)} (base_link, first detection) '
+                f'({self.target}).')
+        start, end, current = self.windows[-1]
+        if end is None and current == idx:
+            self.finish(text)   # still standing at the waypoint that saw it
+            return
+        # the detection arrived after the head left that waypoint: go back
+        pan, tilt = self.waypoints[idx]
+        self.get_logger().info(f'Detection came from pan {pan:.2f}, tilt {tilt:.2f} - '
+                               'pointing the head back')
+        self.send_head(pan, tilt, lambda _fut: self.finish(text))
 
     def on_excluded(self, msg):
         if not self.done and self.window_of(self.stamp_s(msg)) is not None:
@@ -200,6 +219,8 @@ class HeadScan(Node):
         self.send_head(pan, tilt, self.on_arrived)
 
     def on_arrived(self, _fut):
+        if self.done:
+            return              # stopped while moving here (goal was preempted)
         # look from here until `looks` localizer cycles ran on images taken from here
         # (or `max_dwell` s; `dwell` s if the localizer's images never arrive)
         self.windows.append((time.time(), None, self.i - 1))
@@ -222,12 +243,16 @@ class HeadScan(Node):
     def on_dwell(self, end=None):
         if self.timer is None:
             return
-        self.timer.cancel()
-        self.destroy_timer(self.timer)
-        self.timer = None
+        self.cancel_dwell_timer()
         start, _, idx = self.windows[-1]
         self.windows[-1] = (start, end if end is not None else time.time(), idx)
         self.next_waypoint()
+
+    def cancel_dwell_timer(self):
+        if self.timer is not None:
+            self.timer.cancel()
+            self.destroy_timer(self.timer)
+            self.timer = None
 
 
 def main(args=None):

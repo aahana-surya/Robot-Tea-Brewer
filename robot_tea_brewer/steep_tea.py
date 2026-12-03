@@ -41,6 +41,7 @@ import numpy as np
 
 from robot_tea_brewer.cup_task import CupTask
 from robot_tea_brewer.grasp import GRIPPER
+from robot_tea_brewer.objects import OBJECTS
 from robot_tea_brewer.stretch_motion import EXT_RANGE, LIFT_RANGE, run_node
 
 
@@ -64,7 +65,7 @@ class SteepTea(CupTask):
         d('release_time', 4.0)        # s per (slow) release move
         d('release_open_time', 2.0)   # s to open the gripper
         d('release_settle', 1.0)      # s to wait after opening, before moving away
-        d('gripper_open', 0.4)        # joint_gripper_finger_left, as in grasp
+        d('gripper_open', OBJECTS['tea_bag']['gripper_open'])   # as in grasp
         d('retreat_up', 0.08)         # m to raise the empty gripper afterwards
         g = self.g
         self.hover = g('bag_drop') + g('clearance')

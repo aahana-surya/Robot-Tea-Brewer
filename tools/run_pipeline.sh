@@ -49,6 +49,8 @@ if [[ $REAL == 1 ]]; then
 else
   LOC_ARGS=(); SIM_ARGS=()
 fi
+# pour_milk's cup_correction is the real head camera's error: off in the sim
+POUR_ARGS=(); [[ $REAL == 1 ]] || POUR_ARGS=(-p "cup_correction:=[0.0,0.0,0.0]")
 
 LOGDIR="$WS/log/pipeline/$(date +%Y-%m-%d_%H-%M-%S)"
 mkdir -p "$LOGDIR"
@@ -165,7 +167,9 @@ phase() {
   scan "${ph}_scan_cup" cup/position milk_pitcher/position
 
   stage "$ph 5/5 $cup_node"
-  start "${ph}_${cup_node}" "$cup_node" --ros-args "${SIM_ARGS[@]}"
+  local extra=()
+  [[ $cup_node == pour_milk ]] && extra=("${POUR_ARGS[@]}")
+  start "${ph}_${cup_node}" "$cup_node" --ros-args "${SIM_ARGS[@]}" "${extra[@]}"
   # wait for the node's very last line: steep_tea logs 'DONE steeping' BEFORE it
   # releases the bag, pour_milk pours and then puts the pitcher back
   wait_for "${ph}_${cup_node}" "$cup_node FINISHED" "$cup_node aborted" 400

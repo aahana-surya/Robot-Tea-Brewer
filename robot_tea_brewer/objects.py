@@ -20,23 +20,30 @@ OBJECTS = {
         'target_dz': 0.0,                   # published point -> object centre (m, up)
         'approach': 'top',
         'standoff': 0.08,                   # side approach only
-        'side_z': 0.02,
         'obj_width': 0.014,                 # handle neck (sim, 1.75x CAD scale)
         'obj_height': 0.014,                # handle thickness, lying flat
         'grasp_depth': 0.007,               # grasp centre below the top (= mid-height)
         'insert_depth': 0.02,
+        'gripper_open': 0.4,                # joint_gripper_finger_left before grasping
         'carry_wrist': True,                # straighten + roll the wrist for steeping
     },
     'pitcher': {
         'topic': 'milk_pitcher/position',   # rim centre
-        'target_dz': -0.0445,               # rim -> body centre (half of 89 mm)
+        # geometry, not a tuning knob: the localizer reports the RIM centre, this
+        # turns it into the body centre (half of 89 mm down). Must be negative.
+        'target_dz': -0.0445,
         'approach': 'side',
         'standoff': 0.10,                   # fingertips ~6 cm clear of the wall
-        'side_z': 0.015,                    # ~ grasp height (centre + 0.0445 - 0.03)
         'obj_width': 0.08,
         'obj_height': 0.089,
-        'grasp_depth': 0.03,                # 3 cm below the rim, above the belly
+        # grasp height: larger = lower. pregrasp arrives at this height too (side_z
+        # is derived from it), so this is the one value to tune.
+        'grasp_depth': -0.035,               # 3.5 cm below the rim
+        'lift_height': 0.11,                # m to raise it after grasping (clear the table)
         'insert_depth': 0.0,                # fingertips (= grasp centre) on the axis
+        # wider than the tea bag: 0.4 left the fingers too close to the 80 mm body
+        # (real Stretch finger range is about -0.38 .. 1.09)
+        'gripper_open': 1.0,
         'carry_wrist': False,               # keep it upright: don't spill
     },
 }

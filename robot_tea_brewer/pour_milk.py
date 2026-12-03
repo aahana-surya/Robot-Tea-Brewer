@@ -3,29 +3,49 @@
 Run after `pregrasp` / `grasp` with `-p object:=pitcher` (side grasp around the
 body, wrist level, fingers closing along base x, pitcher upright). Then:
   1. (shared with steep_tea, see cup_task.CupTask) collects the cup position
-     (`cup/position`) and goes over the cup: grasp centre `pour_height` above the
-     rim and `pour_dx` beside the cup axis along base x, on the side the pitcher
-     comes from (`pour_side:=auto`; or `front` / `back` = cup on the +x / -x side
-     of the pitcher). The lift goes up before the base moves.
+     (`cup/position`), adds `cup_correction` (base_link, see below) and brings
+     the pitcher BESIDE the cup. It arrives
+     `approach_up` higher (the lift goes up before the base moves, so the
+     pitcher clears the cup) and then lowers.
+     `pour_side`: `left` (default) = pitcher on the cup's +x side, i.e. on the
+     LEFT of the cup as seen from the robot looking out along its arm (-y);
+     `right` = -x side; `auto` = the side the pitcher comes from.
+     (`front` / `back` are the old names: cup on the +x / -x side of the pitcher,
+     i.e. `front` = right, `back` = left.)
+     The pose is derived from where the lip should end up: at full tilt
+     (`pour_angle`) the lip is `lip_dx` from the cup axis and `lip_height` above
+     the rim. Nothing but the wrist moves during the pour, so this fixes how far
+     beside the cup the pitcher can be: the further it tilts, the closer to the
+     cup it has to start (at 2.4 rad the lip swings back past the pitcher axis).
   2. pours: rolls the wrist in `pour_steps` steps over `pour_time` s up to
      `pour_angle`, tilting the pitcher's top toward the cup, holds `pour_hold` s,
-     then turns it upright again over `return_time` s. Rolling about the arm axis
-     keeps the grasp centre in place, so only the rim swings over the cup.
+     then turns it upright again over `return_time` s. No base or lift motion.
+     Before moving, the roll is checked so that no part of the pitcher comes
+     within `clearance` of the cup (rim height inside the cup radius +
+     clearance); a bad parameter set aborts before anything moves.
      `pour_roll_sign`: -1 means a NEGATIVE roll tilts the top toward base +x
      (checked in the sim model).
-  3. (place_back, default on) puts the pitcher back where `grasp` picked it up
-     (`grasp/grasped`, latched, published by grasp), `place_clearance` above that
-     height, opens the gripper, pulls the arm `place_retreat` back and lifts
-     `retreat_up`. Without that message it keeps holding the pitcher.
+  3. (place_back, default on) raises `approach_up`, then puts the pitcher back
+     where `grasp` picked it up (`grasp/grasped`, latched, published by grasp),
+     `place_clearance` above that height, opens the gripper, pulls the arm
+     `place_retreat` back and lifts `retreat_up`. Without that message it keeps
+     holding the pitcher.
 
-Geometry (defaults, 12 oz pitcher gripped 3 cm below the rim): at pour_angle
-1.9 rad (~110 deg) the lip is ~4.5 cm below the grasp centre, so pour_height 0.09
-leaves it ~4.5 cm above the rim. While tilting, the bottom edge on the cup side
-first dips to ~7 cm below the grasp centre, still ~2 cm above the rim.
+Geometry (pitcher in the u-z plane, u = horizontal toward the cup): the lip is
+`lip_r` from the pitcher axis and `lip_h` above the grasp centre. Defaults
+(2.0 rad, lip 2.5 cm from the cup axis, 5 cm above the rim): pitcher axis ~4.1 cm
+from the cup axis, grasp centre ~10 cm above the rim; the lowest point of the
+pitcher stays ~3 cm above the rim while it tilts.
+cup_correction: on the real robot the head camera puts objects too far out, too
+low and a bit back in x. In three pregrasp runs the gripper camera saw the
+pitcher +[2.2..3.3, 3.6..4.2, 6.6..6.9] cm from the head estimate (base_link: x
+forward, y toward the robot, z up); the default is their mean. The gripper
+camera can't see the cup past the pitcher, so it's applied here instead
+(`-p cup_correction:=[0.0,0.0,0.0]` to turn off, e.g. in the sim).
 No refine by default: with the pitcher in the gripper the gripper camera mostly
 sees the pitcher, not the cup (`-p refine:=true` to try anyway).
 
-DRY RUN with `-p execute:=false`. Needs the base in navigation mode.
+DRY RUN with `-p execute:=false` (prints the pose and runs the clearance check). Needs the base in navigation mode.
 """
 import time
 
@@ -34,34 +54,85 @@ from geometry_msgs.msg import PointStamped
 
 from robot_tea_brewer.cup_task import CupTask
 from robot_tea_brewer.grasp import GRIPPER
+from robot_tea_brewer.objects import OBJECTS
 from robot_tea_brewer.stretch_motion import LATCHED, LIFT_RANGE, run_node
 
-ROLL_RANGE = (-3.14, 3.14)
+ROLL_RANGE = (-2.9, 2.9)    # Stretch wrist roll is about +/-2.91 rad
+SIDES = ('left', 'right', 'auto', 'front', 'back')
+
+
+def rotate(u, z, th):
+    """Tilt a point (u toward the cup, z up) about the origin, top toward +u."""
+    c, s = np.cos(th), np.sin(th)
+    return u * c + z * s, -u * s + z * c
+
+
+def pour_pose(angle, lip_dx, lip_height, lip_r, lip_h):
+    """Grasp-centre (u, z) from the rim centre so the lip ends at (-lip_dx, lip_height).
+
+    u is measured toward the cup (the pitcher sits at negative u), z up from the rim.
+    """
+    du, dz = rotate(lip_r, lip_h, angle)           # lip relative to the grasp centre
+    return -lip_dx - du, lip_height - dz
+
+
+def min_clearance(path, lip_r, lip_h, body_r, height, cup_r):
+    """Smallest height above the rim of any pitcher point inside the cup radius.
+
+    `path` is a list of (tilt, grasp u, grasp z). The pitcher is a u-z rectangle:
+    u in [-body_r, body_r] around its axis, from its rim (lip_h above the grasp)
+    down `height`. Returns (clearance, index) or (inf, None) if nothing ever
+    comes over the cup.
+    """
+    us = np.linspace(-body_r, body_r, 17)
+    zs = np.linspace(lip_h - height, lip_h, 19)
+    U, Z = np.meshgrid(us, zs)
+    best, where = np.inf, None
+    for k, (th, gu, gz) in enumerate(path):
+        ru, rz = rotate(U, Z, th)
+        pu, pz = gu + ru, gz + rz
+        inside = np.abs(pu) < cup_r
+        if inside.any():
+            c = float(pz[inside].min())
+            if c < best:
+                best, where = c, k
+    return best, where
 
 
 class PourMilk(CupTask):
     def __init__(self):
         super().__init__('pour_milk', refine=False)
         d = self.declare_parameter
-        d('pour_side', 'auto')        # auto | front (cup at +x of the pitcher) | back
-        d('pour_dx', 0.04)            # m, pitcher axis from the cup axis along base x
-        d('pour_height', 0.09)        # m, grasp centre above the rim
-        d('pour_angle', 1.9)          # rad of tilt (~110 deg)
+        p = OBJECTS['pitcher']
+        d('cup_correction', [-0.01, -0.01, 0.0])   # m, base_link, added to the head estimate
+        d('pour_side', 'left')        # left | right | auto | front | back (see docstring)
+        d('approach_up', 0.05)        # m higher while driving past / away from the cup
+        d('pour_angle', 2.0)          # rad of tilt (~115 deg); more = pitcher closer to the cup
+        d('lip_dx', 0.025)            # m, lip from the cup axis at full tilt (pitcher side)
+        d('lip_height', 0.05)         # m, lip above the rim at full tilt
         d('pour_steps', 8)
         d('pour_time', 8.0)           # s to tilt from upright to pour_angle (slow)
         d('pour_hold', 3.0)           # s at full tilt
         d('return_time', 3.0)         # s back to upright
         d('pour_roll_sign', -1.0)     # roll sign that tilts the top toward base +x
+        # pitcher / cup geometry (12 oz pitcher, sim paper cup)
+        d('lip_r', 0.039)             # m, lip (rim edge toward the cup) from the pitcher axis
+        d('lip_h', 0.035)             # m, rim above the grasp centre (grasp ~3.5 cm below it)
+        d('pitcher_radius', 0.042)    # m, belly
+        d('pitcher_height', p['obj_height'])
+        d('cup_radius', 0.045)
+        d('clearance', 0.01)          # m, minimum gap between pitcher and cup rim
         d('place_back', True)
         d('grasped_topic', 'grasp/grasped')
         d('place_clearance', 0.015)   # m above the grasp height (lift settles a bit low)
         d('place_time', 3.0)          # s per place move
-        d('gripper_open', 0.4)        # joint_gripper_finger_left, as in grasp
+        d('gripper_open', p['gripper_open'])   # as in grasp
         d('place_retreat', 0.10)      # m to pull the arm back after letting go
         d('retreat_up', 0.05)         # m to raise the empty gripper afterwards
-        if self.g('pour_side') not in ('auto', 'front', 'back'):
-            raise ValueError(f"pour_side must be auto, front or back, got {self.g('pour_side')!r}")
-        self.dir = 1.0                # +1: tilt toward base +x (cup in front of the pitcher)
+        if self.g('pour_side') not in SIDES:
+            raise ValueError(f"pour_side must be one of {SIDES}, got {self.g('pour_side')!r}")
+        self.dir = -1.0               # +1: tilt toward base +x (pitcher on the cup's -x side)
+        self.pose = (0.0, 0.0)       # grasp centre (u toward the cup, z) from the rim
         self.grasped = None
         self.create_subscription(PointStamped, self.g('grasped_topic'), self.on_grasped, LATCHED)
         self.start()
@@ -70,25 +141,73 @@ class PourMilk(CupTask):
         self.grasped = (msg.header.frame_id,
                         np.array([msg.point.x, msg.point.y, msg.point.z]))
 
+    def _run(self, cup_fixed):
+        """Add cup_correction (base_link axes) to the head-camera cup estimate."""
+        corr = np.asarray(self.g('cup_correction'), float)
+        if np.any(corr):
+            try:
+                self.motion.wait_for_joints()
+                _, R = self.motion.pose_in_fixed(fresh=True)
+                fixed = R @ corr
+                self.get_logger().info(
+                    f'Cup correction {corr.round(3)} (base_link) = {fixed.round(3)} in '
+                    f'{self.motion.fixed}: {np.round(cup_fixed, 3)} -> '
+                    f'{np.round(cup_fixed + fixed, 3)}')
+                cup_fixed = cup_fixed + fixed
+            except Exception as e:
+                self.get_logger().error(f'pour_milk aborted: cup correction failed: {e}')
+                self.motion.stop()
+                return
+        super()._run(cup_fixed)
+
+    # ---- geometry ----
+    def offset(self, u, z):
+        """base_link offset from the rim centre for grasp-centre (u toward cup, z)."""
+        return np.array([self.dir * u, 0.0, z])
+
     def prepare(self, cup_fixed):
-        side = self.g('pour_side')
+        g, log = self.g, self.get_logger()
+        side = g('pour_side')
         if side == 'auto':
             dx = self.motion.in_base(cup_fixed)[0] - self.motion.grasp_in_base()[0]
             self.dir = 1.0 if dx >= 0 else -1.0
         else:
-            self.dir = 1.0 if side == 'front' else -1.0
-        self.get_logger().info(
-            f"Pouring toward base {'+' if self.dir > 0 else '-'}x "
-            f'(pitcher {self.g("pour_dx")} m on the other side of the cup axis)')
+            # cup toward base +x of the pitcher <=> pitcher on the cup's -x (right) side
+            self.dir = 1.0 if side in ('right', 'front') else -1.0
+        log.info(f"Pitcher on the {'right (-x)' if self.dir > 0 else 'left (+x)'} side of "
+                 f"the cup, pouring toward base {'+' if self.dir > 0 else '-'}x")
+        self.pose = pour_pose(g('pour_angle'), g('lip_dx'), g('lip_height'),
+                              g('lip_r'), g('lip_h'))
+        u, z = self.pose
+        log.info(f'Pitcher axis {-u:.3f} m from the cup axis, grasp centre {z:.3f} m '
+                 f'above the rim')
+        n = 24
+        path = [(g('pour_angle') * k / n, u, z) for k in range(n + 1)]
+        clear, k = min_clearance(path, g('lip_r'), g('lip_h'), g('pitcher_radius'),
+                                 g('pitcher_height'), g('cup_radius') + g('clearance'))
+        if k is not None and clear < g('clearance'):
+            raise RuntimeError(
+                f'pitcher would come {clear:.3f} m above the rim over the cup at tilt '
+                f'{path[k][0]:.2f} rad (need {g("clearance")} m): raise lip_height')
+        log.info(f'Clearance check ok (lowest pitcher point over the cup: {clear:.3f} m '
+                 f'above the rim)')
 
     def cup_offset(self):
-        return np.array([-self.dir * self.g('pour_dx'), 0.0, self.g('pour_height')])
+        return self.offset(*self.pose)
 
     def dry_run_text(self):
         return (f'would hold the pitcher {np.round(self.cup_offset(), 3)} m from the rim '
-                f'centre, tilt it {self.g("pour_angle"):.2f} rad over {self.g("pour_time")} s, '
-                f'hold {self.g("pour_hold")} s'
+                f'centre, tilt it {self.g("pour_angle"):.2f} rad over '
+                f'{self.g("pour_time")} s, hold {self.g("pour_hold")} s'
                 + (', then put it back.' if self.g('place_back') else '.'))
+
+    # ---- motion ----
+    def go_over_cup(self, cup_fixed):
+        """Arrive approach_up above the start pose (clear of the cup), then lower."""
+        m = self.motion
+        up = np.array([0.0, 0.0, self.g('approach_up')])
+        m.go_to(cup_fixed, self.cup_offset() + up, wrist=m.wrist(), raise_before_drive=True)
+        return m.go_to(cup_fixed, self.cup_offset(), wrist=m.wrist())
 
     def pour(self):
         g, m, log = self.g, self.motion, self.get_logger()
@@ -116,7 +235,10 @@ class PourMilk(CupTask):
             log.warn(f'{g("grasped_topic")} is in {frame!r}, not {m.fixed!r} - not placing.')
             return
         log.info(f'Placing the pitcher back at {spot.round(3)} in {m.fixed}')
-        # drive back along x at pour height (clear of the cup), lower, then extend
+        # up first so the pitcher clears the cup if the way back passes over it
+        m.move_joints(['joint_lift'],
+                      [min(m.joints['joint_lift'] + g('approach_up'), LIFT_RANGE[1])],
+                      secs=g('place_time'))
         m.go_to(spot, g('place_clearance'), wrist=m.wrist(), raise_before_drive=True)
         m.move_joints([GRIPPER], [g('gripper_open')], secs=g('place_time'))
         time.sleep(0.5)

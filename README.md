@@ -218,9 +218,12 @@ Notes:
   latched `grasp/grasped` to put the pitcher back.
 - The cup step counts as done when the node logs `<node> FINISHED.` (after the bag
   release / after putting the pitcher back), and as failed on `<node> aborted`.
-- `head_scan` sweeps all waypoints (two localizer cycles each) and then points the
-  head at the best detection (not the first one); the pitcher scan ignores spots where the cup was seen more
-  often, and the cup scans ignore spots where the pitcher was.
+- `head_scan` stops at the first detection made while the head is standing still and
+  keeps the head pointed there. With `-p full_sweep:=true` it instead sweeps all
+  waypoints (two localizer cycles each) and points the head at the best detection; in
+  that mode the pitcher scan ignores spots where the cup was seen more often, and the
+  cup scans ignore spots where the pitcher was (the `exclude_topics` the script passes
+  are only used with `full_sweep:=true`).
 - Stage timeouts (420 s for the scans: a scan waits for two localizer cycles per waypoint, 300 s for pregrasp / grasp, 400 s for the cup
   step) are set in the `wait_for` calls in the script.
 After the last dip, `steep_tea` (`release`, default on; `-p release:=false` to keep holding
@@ -236,7 +239,7 @@ against the cup wall instead of the string bending over the rim.
 
 ### Pour milk (milk pitcher)
 Same pregrasp / grasp steps as the tea bag, with `-p object:=pitcher` (side grasp around
-the body, 3 cm below the rim, wrist level, pitcher kept upright; see `objects.py`), then
+the body, 4.5 cm below the rim, wrist level, pitcher kept upright and lifted 15 cm; see `objects.py`), then
 `pour_milk` instead of `steep_tea`. Run with the yolo_world terminals above (the head
 localizer publishes `milk_pitcher/position`; `head_scan --ros-args -p
 target_topic:=milk_pitcher/position` to look for it):
@@ -246,11 +249,19 @@ ros2 run robot_tea_brewer grasp --ros-args -p object:=pitcher
 ros2 run robot_tea_brewer pour_milk          # start once the pitcher is lifted
 # dry run: -p execute:=false     real robot: add -p use_sim_time:=false to all three
 ```
-`pour_milk` holds the pitcher `pour_dx` (0.04 m) beside the cup axis, on the side it
-came from, with the grasp centre `pour_height` (0.09 m) above the rim. It then rolls the
-wrist slowly (`pour_angle` 1.9 rad in `pour_steps` 8 steps over `pour_time` 8 s), holds
-`pour_hold` (3 s), turns the pitcher upright and (`place_back`, default on) puts it back
-where `grasp` picked it up (`grasp/grasped`, so keep the grasp node running).
+`pour_milk` brings the pitcher beside the cup, on the cup's +x side (`pour_side:=left`,
+left of the cup as seen from the robot looking out along its arm; `right` / `auto` also work).
+Its pose comes from where the lip should end up at full tilt: `lip_dx` (2.5 cm) from the cup
+axis, `lip_height` (5 cm) above the rim, which with `pour_angle` 2.0 rad (~115 deg) puts the
+pitcher axis ~4 cm from the cup axis and the grasp centre ~10 cm above the rim. It arrives
+`approach_up` (5 cm) higher and lowers, so it never drives across the cup at pour height.
+It then rolls the wrist slowly (`pour_steps` 8 steps over `pour_time` 8 s; no base or lift
+motion), holds `pour_hold` (3 s), turns the pitcher upright and (`place_back`, default on)
+puts it back where `grasp` picked it up (`grasp/grasped`, so keep the grasp node running).
+The roll is checked for `clearance` to the cup before anything moves (also in the dry run).
+The head-camera cup position is shifted by `cup_correction` (base_link, default
+[0.027, 0.038, 0.068] m: the real head camera reads objects too far out and too low, measured
+against the gripper camera). In the sim pass `-p cup_correction:=[0.0,0.0,0.0]`.
 The pitcher's handle must not face the robot or point along base x (a finger would hit
 it). In the sim scene it faces away from the robot, so the pour goes over the side of the
 rim, not the spout.

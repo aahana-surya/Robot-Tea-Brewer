@@ -6,7 +6,7 @@
 tea_bag: the orange tea-bag handle lying flat on the table, long axis
 along base x. It is gripped at its neck: 14 mm wide (y) x 14 mm thick (z)
 (`obj_width` / `obj_height`), centre `grasp_depth` below its top face.
-pitcher: gripped from the side around the body, 3 cm below the rim, and kept
+pitcher: gripped from the side around the body, 4.5 cm below the rim, and kept
 upright (no carry roll).
 
 When done (lifted, wrist in carry pose) it publishes where the grasp centre was
@@ -82,10 +82,10 @@ class Grasp(Node):
         # goal, close anyway when within this much (and stop pushing the lift down)
         d('contact_tol', 0.015)
         d('max_push', 0.02)          # m, max extra lift-down correction beyond the plan
-        d('gripper_open', 0.4)       # joint_gripper_finger_left (rad-ish units)
+        d('gripper_open', obj['gripper_open'])   # joint_gripper_finger_left (rad-ish units)
         d('gripper_close', -0.2)     # past contact -> squeezes the block
         d('miss_margin', 0.01)       # closed within this of gripper_close = missed the block
-        d('lift_height', 0.10)       # m to raise the block after grasping
+        d('lift_height', obj.get('lift_height', 0.10))   # m to raise the object after grasping
         d('carry_wrist', obj['carry_wrist'])   # after lifting, re-orient the wrist for steeping
         d('carry_pitch', 0.0)        # rad, level wrist
         d('carry_roll_delta', -4.71) # rad, roll relative to the roll after pregrasp (-270 deg = same pose as +90, other way round)
