@@ -1,4 +1,4 @@
-"""ROS 2 node: open-vocabulary 3D localization of the orange block and cup.
+"""ROS 2 node: open-vocabulary 3D localization of the orange block, cup and milk pitcher.
 
 YOLO-World finds the targets from TEXT prompts only (no color thresholds, no
 training). The best box per target is turned into a 3D point with the depth
@@ -15,6 +15,8 @@ Targets
           Published on `orange_block/position`.
           (Upright block instead: -p block_drop:=0.0 -p block_half_depth:=<half width>.)
   cup   : published on `cup/position` (centre of the cup axis at the rim).
+  pitcher: stainless-steel milk pitcher, published on `milk_pitcher/position`
+          (centre of the pitcher axis at the rim, like the cup).
 
 Also publishes annotated images on `yolo_world/annotated_image`.
 
@@ -31,6 +33,8 @@ start a second instance in its own namespace:
   ros2 run robot_tea_brewer yolo_world_localizer --ros-args -r __ns:=/gripper \
       -p camera:=gripper              # -> /gripper/orange_block/position
 """
+from itertools import combinations, product
+
 import cv2
 import numpy as np
 import rclpy
@@ -77,6 +81,15 @@ def rotated_to_original(u, v, rotate, w, h):
     return u, v
 
 
+def iou(a, b):
+    """Intersection over union of two xyxy boxes."""
+    iw = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    ih = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = iw * ih
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
 class YoloWorldLocalizer(Node):
     def __init__(self):
         super().__init__('yolo_world_localizer')
@@ -113,8 +126,15 @@ class YoloWorldLocalizer(Node):
         d('cup_conf', 0.25)
         d('cup_radius', 0.045)                # m, to move from visible wall to cup axis
         d('cup_half_height', 0.05)            # m, to get the rim from the box centre
+        d('pitcher_prompt', 'stainless steel milk pitcher')
+        d('pitcher_conf', 0.15)
+        d('pitcher_radius', 0.04)             # m, visible wall -> pitcher axis (76-84 mm dia)
+        d('pitcher_half_height', 0.0445)      # m, 3.5 in tall
         # 'robot' is left out on purpose: near the arm it out-scores the block and steals its boxes
         d('distractors', ['table', 'wall'])
+        # boxes overlapping more than this are the same object: one target each. YOLO-World
+        # also calls the pitcher a 'paper cup' (often with a higher score than the real cup)
+        d('same_object_iou', 0.5)
         d('show', False)
         # Deproject in the COLOR image's frame. The pixels come from the color image
         # and the sim renders depth from the color camera's viewpoint (aligned), but
@@ -130,8 +150,11 @@ class YoloWorldLocalizer(Node):
         torch.set_num_threads(int(g('threads')))
         self.period, self.show = g('period'), g('show')
         self.cfg = {'block': (g('block_prompt'), g('block_conf')),
-                    'cup': (g('cup_prompt'), g('cup_conf'))}
-        self.cup_r, self.cup_hh = g('cup_radius'), g('cup_half_height')
+                    'cup': (g('cup_prompt'), g('cup_conf')),
+                    'pitcher': (g('pitcher_prompt'), g('pitcher_conf'))}
+        # open-top containers: (radius, half height) to go from the visible wall to the rim centre
+        self.vessels = {'cup': (g('cup_radius'), g('cup_half_height')),
+                        'pitcher': (g('pitcher_radius'), g('pitcher_half_height'))}
         self.block_hd = g('block_half_depth')
         self.block_drop = g('block_drop')
         self.hsv_lo = np.array(g('orange_hsv_lo'), np.uint8)
@@ -139,8 +162,10 @@ class YoloWorldLocalizer(Node):
         self.orange_min_px = g('orange_min_px')
         self.color_fallback = g('color_fallback')
         self.imgsz = int(g('imgsz'))
+        self.same_iou = g('same_object_iou')
 
-        self.classes = [self.cfg['block'][0], self.cfg['cup'][0]] + list(g('distractors'))
+        self.keys = list(self.cfg)            # class index i <-> self.keys[i]
+        self.classes = [self.cfg[k][0] for k in self.keys] + list(g('distractors'))
         self.model = YOLOWorld(g('model'))
         self.model.set_classes(self.classes)
         self.device = g('device') or None
@@ -149,6 +174,7 @@ class YoloWorldLocalizer(Node):
         self.info = self.depth = self.depth_frame = self.color_frame = None
         self.use_color_frame = g('use_color_frame')
         self.last_t = 0.0
+        self.last_log = {}                    # (target, message kind) -> last log time
         self.tf_buffer = Buffer()
         TransformListener(self.tf_buffer, self)
 
@@ -156,7 +182,8 @@ class YoloWorldLocalizer(Node):
         self.create_subscription(Image, g('depth_topic'), self.on_depth, qos_profile_sensor_data)
         self.create_subscription(Image, g('color_topic'), self.on_color, qos_profile_sensor_data)
         self.pub = {k: self.create_publisher(PointStamped, f'{n}/position', 10)
-                    for k, n in (('block', 'orange_block'), ('cup', 'cup'))}
+                    for k, n in (('block', 'orange_block'), ('cup', 'cup'),
+                                 ('pitcher', 'milk_pitcher'))}
         self.pub_img = self.create_publisher(Image, 'yolo_world/annotated_image', 1)
         self.get_logger().info(f'Camera {cam!r} on {platform} ({g("color_topic")}, '
                                f'depth {g("depth_topic")}, rotate {self.rotate}); '
@@ -274,6 +301,42 @@ class YoloWorldLocalizer(Node):
                 p = p + extra_depth * d / n
         return p
 
+    def assign(self, res, top_k=4):
+        """Pick at most one box per target, never the same object for two targets.
+
+        Maximises the summed confidence over all targets, so e.g. the pitcher box that
+        also scores as 'paper cup' goes to the pitcher and the cup takes the real cup.
+        Returns {key: (xyxy, conf) or None}.
+        """
+        cands = []
+        for i, key in enumerate(self.keys):
+            thr = self.cfg[key][1]
+            boxes = sorted(((b.xyxy[0].tolist(), float(b.conf)) for b in res.boxes
+                            if int(b.cls) == i and float(b.conf) >= thr),
+                           key=lambda c: c[1], reverse=True)[:top_k]
+            cands.append([None] + boxes)
+        best, best_score = (None,) * len(self.keys), -1.0
+        for combo in product(*cands):
+            chosen = [c for c in combo if c is not None]
+            if any(iou(a[0], b[0]) > self.same_iou for a, b in combinations(chosen, 2)):
+                continue
+            score = sum(c[1] for c in chosen)
+            if score > best_score:
+                best, best_score = combo, score
+        return dict(zip(self.keys, best))
+
+    def log(self, key, kind, text, every, level='info'):
+        """Throttled log per (target, kind).
+
+        rclpy's throttle_duration_sec throttles per call site, so with one log line shared
+        by all targets only the first target (the block) was ever printed.
+        """
+        now = self.get_clock().now().nanoseconds * 1e-9
+        if now - self.last_log.get((key, kind), -1e9) < every:
+            return
+        self.last_log[(key, kind)] = now
+        getattr(self.get_logger(), level)(text)
+
     def on_color(self, msg):
         now = self.get_clock().now().nanoseconds * 1e-9
         if now - self.last_t < self.period:
@@ -293,17 +356,17 @@ class YoloWorldLocalizer(Node):
 
         # frame is always BGR here (converted above), whatever the source encoding
         annotated = img.copy()
-        for i, key in enumerate(('block', 'cup')):
-            prompt, thr = self.cfg[key]
-            boxes = [b for b in res.boxes if int(b.cls) == i and float(b.conf) >= thr]
-            if boxes:
-                b = max(boxes, key=lambda b: float(b.conf))
-                box, src = b.xyxy[0].tolist(), f'conf={float(b.conf):.2f}'
+        picked = self.assign(res)
+        for key in self.keys:
+            prompt = self.cfg[key][0]
+            if picked[key] is not None:
+                box, conf = picked[key]
+                src = f'conf={conf:.2f}'
             elif key == 'block' and self.color_fallback and \
                     (box := self.orange_blob(img)) is not None:
                 src = 'color'
             else:
-                self.get_logger().info(f'{prompt!r} not visible', throttle_duration_sec=3.0)
+                self.log(key, 'missing', f'{prompt!r} not visible', 3.0)
                 continue
             x1, y1, x2, y2 = (int(c) for c in box)
             cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 255, 0), 2)
@@ -313,24 +376,24 @@ class YoloWorldLocalizer(Node):
             if key == 'block':
                 uv, extra = self.orange_center(img, box), self.block_hd
                 if uv is None:
-                    self.get_logger().warn('no orange pixels in block box - using box centre',
-                                           throttle_duration_sec=3.0)
+                    self.log(key, 'no_orange', 'no orange pixels in block box - using box centre',
+                             3.0, 'warn')
                 else:
                     cv2.circle(annotated, (int(uv[0]), int(uv[1])), 4, (0, 0, 255), -1)
             else:
-                extra = self.cup_r
+                extra = self.vessels[key][0]
             try:
                 z_cam = self.orange_depth(img, box, (w, h)) if key == 'block' else None
                 p = self.locate(box, (w, h), extra, uv, horizontal=(key == 'block'),
                                 z_cam=z_cam)
             except Exception as e:  # tf2 raises several exception types
-                self.get_logger().warn(f'TF lookup failed: {e}', throttle_duration_sec=2.0)
+                self.log(key, 'tf', f'TF lookup failed: {e}', 2.0, 'warn')
                 continue
             if p is None:
-                self.get_logger().warn(f'no valid depth for {prompt!r}', throttle_duration_sec=2.0)
+                self.log(key, 'depth', f'no valid depth for {prompt!r}', 2.0, 'warn')
                 continue
-            if key == 'cup':
-                p[2] += self.cup_hh                # box centre is mid-height; use rim
+            if key in self.vessels:
+                p[2] += self.vessels[key][1]       # box centre is mid-height; use rim
             else:
                 p[2] -= self.block_drop            # top face -> centre of a flat object
             out = PointStamped()
@@ -338,9 +401,8 @@ class YoloWorldLocalizer(Node):
             out.header.stamp = msg.header.stamp
             out.point.x, out.point.y, out.point.z = (float(c) for c in p)
             self.pub[key].publish(out)
-            self.get_logger().info(
-                f'{prompt!r} {src} @ {self.target}: '
-                f'{p[0]:.3f} {p[1]:.3f} {p[2]:.3f}', throttle_duration_sec=1.0)
+            self.log(key, 'position', f'{prompt!r} {src} @ {self.target}: '
+                     f'{p[0]:.3f} {p[1]:.3f} {p[2]:.3f}', 1.0)
         # build the message by hand: cv_bridge.cv2_to_imgmsg breaks with OpenCV 5 (renumbered
         # CV_* type constants -> KeyError), and an explicit bgr8 encoding lets rqt show colour
         annotated = np.ascontiguousarray(annotated)

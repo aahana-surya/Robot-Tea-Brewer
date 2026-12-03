@@ -7,6 +7,8 @@ rewrites <models>/scene.xml with:
     tied to a 3D-printed orange handle (the part the robot grips), all on ONE
     rigid body (lift the handle -> bag follows)
   * a hollow white paper cup with a cardboard sleeve (open top, bag can drop in)
+  * a hollow stainless-steel milk pitcher (12 oz / 350 ml: 3 in across the top,
+    3.5 in tall, belly wider than the mouth) with a pour spout and a handle
 
 Usage:  python3 tools/make_scene.py [models_dir]
 """
@@ -49,6 +51,17 @@ STRING_PTS = [(0.040, 0, 0.005), (0.058, 0.006, 0.003), (0.076, -0.006, 0.003),
 
 BAG_ROT = 3   # np.rot90 turns so photo features land on the right box end
 CUP_R, CUP_HALF_H, CUP_WALL, CUP_SIDES = 0.045, 0.05, 0.0015, 20
+
+# Milk pitcher (12 oz / 350 ml): 3 in (76 mm) across the mouth, 3.5 in (89 mm) tall,
+# the belly a little wider than the mouth. Walls taper from PITCHER_R_BOT to
+# PITCHER_R_TOP. Spout points along +x, handle along -x (body frame).
+# Yaw pi/2 turns the handle AWAY from the robot (world -y): the gripper comes in
+# from +y with its fingers closing along x, so a handle toward the robot or along
+# x would be in the way of the side grasp (pour_milk). The spout then faces the robot.
+PITCHER_POS, PITCHER_YAW = (-0.13, -0.66, 0.53), math.pi / 2
+PITCHER_R_BOT, PITCHER_R_TOP, PITCHER_HALF_H = 0.042, 0.038, 0.0445
+PITCHER_WALL, PITCHER_SIDES = 0.0012, 24
+PITCHER_RGBA = '.74 .75 .78 1'
 
 
 def _noise(rng, h, w, sigma):
@@ -170,6 +183,45 @@ def cup_xml():
     return '\n'.join(out)
 
 
+def _quat_zy(yaw, pitch):
+    """Quaternion (w x y z) for Rz(yaw) * Ry(pitch)."""
+    cz, sz, cy, sy = math.cos(yaw / 2), math.sin(yaw / 2), math.cos(pitch / 2), math.sin(pitch / 2)
+    return (cz * cy, -sz * sy, cz * sy, sz * cy)
+
+
+def pitcher_xml():
+    """Hollow tapered steel pitcher: N tilted wall slabs + bottom, spout lip, handle."""
+    out = [f'    <body name="milk_pitcher" pos="{fmt(PITCHER_POS)}" euler="0 0 {PITCHER_YAW:.5f}">',
+           '      <freejoint/>']
+    h, rb, rt = PITCHER_HALF_H, PITCHER_R_BOT, PITCHER_R_TOP
+    tilt = -math.atan2(rb - rt, 2 * h)               # lean the slab tops inward
+    slab_hh = math.hypot(2 * h, rb - rt) / 2
+    r_mid = (rb + rt) / 2
+    slab_w = rb * math.tan(math.pi / PITCHER_SIDES) * 1.05
+    common = 'friction="1 .1 .1" material="steel"'
+    for i in range(PITCHER_SIDES):
+        a = 2 * math.pi * i / PITCHER_SIDES
+        out.append(
+            f'      <geom type="box" size="{PITCHER_WALL} {slab_w:.5f} {slab_hh:.5f}" '
+            f'pos="{fmt((r_mid * math.cos(a), r_mid * math.sin(a), 0))}" '
+            f'quat="{fmt(_quat_zy(a, tilt))}" mass=".006" {common}/>')
+    out.append(f'      <geom type="cylinder" size="{rb} .002" pos="0 0 {-h + 0.002:.5g}" '
+               f'mass=".05" {common}/>')
+    # pour spout: a short lip at the rim, flared outward along +x
+    out.append(f'      <geom name="pitcher_spout" type="box" size="{PITCHER_WALL} .012 .008" '
+               f'pos="{rt + 0.004:.5g} 0 {h + 0.004:.5g}" quat="{fmt(_quat_zy(0, 0.6))}" '
+               f'mass=".004" {common}/>')
+    # handle (along -x): top bar from the rim, drop down, angle back into the belly
+    x0, xo, r = -(rt - 0.001), -(rt + 0.03), 0.004
+    for name, a, b in (('top', (x0, 0, h - 0.008), (xo, 0, h - 0.008)),
+                       ('side', (xo, 0, h - 0.008), (xo, 0, -0.012)),
+                       ('low', (xo, 0, -0.012), (-(rb - 0.001), 0, -h + 0.02))):
+        out.append(f'      <geom name="pitcher_handle_{name}" type="capsule" size="{r}" '
+                   f'fromto="{fmt(a)} {fmt(b)}" mass=".01" {common}/>')
+    out.append('    </body>')
+    return '\n'.join(out)
+
+
 def scene_xml():
     pts = ' '.join(fmt(p) for p in STRING_PTS)
     elems = ' '.join(f'{i} {i + 1}' for i in range(len(STRING_PTS) - 1))
@@ -195,6 +247,7 @@ def scene_xml():
     <material name="tea_bag" texture="tea_bag" rgba=".72 .72 .72 1"/>
     <texture type="2d" name="paper_cup" file="paper_cup.png"/>
     <material name="paper_cup" texture="paper_cup" rgba="1 1 1 1"/>
+    <material name="steel" rgba="{PITCHER_RGBA}" specular=".9" shininess=".8"/>
     {handle_assets()}
   </asset>
 
@@ -222,6 +275,9 @@ def scene_xml():
 
     <!-- Paper cup (hollow, open top) -->
 {cup_xml()}
+
+    <!-- Stainless-steel milk pitcher (hollow, open top, spout +x, handle -x) -->
+{pitcher_xml()}
   </worldbody>
 </mujoco>
 '''

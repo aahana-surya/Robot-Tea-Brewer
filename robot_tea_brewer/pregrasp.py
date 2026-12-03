@@ -1,8 +1,12 @@
 """ROS 2 node: move Stretch's gripper to a pregrasp pose next to the target object.
 
-Reads the target position from `orange_block/position` (published by
-yolo_world_localizer, base_link frame; override with `-p tag_topic:=...`), then
-(see StretchMotion.go_to):
+`-p object:=tea_bag` (default) or `-p object:=pitcher` selects the target and
+the defaults for it (topic, approach, standoff, ... see objects.py).
+
+Reads the target position from the object's topic (`orange_block/position` /
+`milk_pitcher/position`, published by yolo_world_localizer, base_link frame;
+override with `-p tag_topic:=...`), shifted by `target_dz` to the object's centre
+(the pitcher is published at its rim), then (see StretchMotion.go_to):
   1. sets the wrist: pointing down and rolled 90 deg (pitch -1.57, roll 1.57,
      `approach:=top`, default - for the flat orange handle) or level
      (pitch 0, `approach:=side` - for an upright block),
@@ -26,13 +30,13 @@ DRY RUN with `-p execute:=false`: prints the plan and does not move.
 Needs the base in navigation mode (the node calls /switch_to_navigation_mode).
 """
 import numpy as np
-import rclpy
 from geometry_msgs.msg import PointStamped
 from rclpy.node import Node
 
+from robot_tea_brewer.objects import object_preset
 from robot_tea_brewer.stretch_motion import (
     LATCHED, WRIST_DOWN, StretchMotion, TargetSampler, declare_motion_parameters,
-    sim_time_overrides)
+    refine_target, run_node, sim_time_overrides)
 
 
 class Pregrasp(Node):
@@ -40,20 +44,22 @@ class Pregrasp(Node):
         super().__init__('pregrasp', parameter_overrides=sim_time_overrides())
         declare_motion_parameters(self)
         d = self.declare_parameter
+        obj = object_preset(self)
         # YOLO-World detection (yolo_world_localizer), base_link frame
-        d('tag_topic', 'orange_block/position')
+        d('tag_topic', obj['topic'])
+        d('target_dz', obj['target_dz'])        # m added to the detected height
         # 'side': gripper level (pitch 0), stops `standoff` short of the object at
         #         about grasp height; `grasp` then extends straight in.
         # 'top' : gripper pointing down, `hover` above the object.
-        d('approach', 'top')
+        d('approach', obj['approach'])
         d('hover', 0.10)         # m above the object (top)
         d('wrist_roll', 1.57)    # top: fingers close along base y
-        d('standoff', 0.08)      # m short of the object along the arm (side)
-        d('side_z', 0.02)        # m above the detected centre (side)
+        d('standoff', obj['standoff'])   # m short of the object along the arm (side)
+        d('side_z', obj['side_z'])       # m above the object centre (side)
         d('samples', 10)
         d('execute', True)
         d('refine', True)                       # re-measure with the gripper camera
-        d('refine_topic', 'gripper/orange_block/position')
+        d('refine_topic', 'gripper/' + obj['topic'])
         d('refine_samples', 5)
         d('refine_timeout', 30.0)               # s (wall) to wait for the gripper samples
         d('max_correction', 0.08)               # m, larger -> distrust the gripper camera
@@ -73,36 +79,30 @@ class Pregrasp(Node):
         self.target_pub = self.create_publisher(PointStamped, 'pregrasp/target', LATCHED)
         self.refine = g('refine')
         self.refine_timeout, self.max_corr = g('refine_timeout'), g('max_correction')
-        self.refiner = (TargetSampler(self, self.motion, g('refine_topic'), g('refine_samples'))
-                        if self.refine else None)
-        self.sampler = TargetSampler(self, self.motion, g('tag_topic'), g('samples'), self.run)
+        dz = g('target_dz')
+        self.refiner = (TargetSampler(self, self.motion, g('refine_topic'), g('refine_samples'),
+                                      dz=dz) if self.refine else None)
+        self.sampler = TargetSampler(self, self.motion, g('tag_topic'), g('samples'), self.run,
+                                     dz=dz)
         self.get_logger().info(
             f'Collecting {g("samples")} target samples '
             f'({"EXECUTE" if self.execute else "DRY RUN"})...')
 
     def refine_target(self, head_fixed, err):
         """Re-measure with the gripper camera and move again; returns (target, err)."""
-        m = self.motion
-        self.get_logger().info(
-            f'Refining with the gripper camera ({self.refiner.topic}, '
-            f'{self.refiner.n} samples)...')
-        new = self.refiner.collect(timeout=self.refine_timeout)
+        new = refine_target(self, self.refiner, head_fixed, self.refine_timeout,
+                            self.max_corr, 'object')
         if new is None:
-            self.get_logger().warn(
-                'No gripper-camera position (is the /gripper localizer running and does '
-                'it see the object?) - keeping the head-camera position.')
             return head_fixed, err
-        corr = new - head_fixed
-        self.get_logger().info(
-            f'Gripper camera: {np.round(new, 3)} in {m.fixed}, correction '
-            f'{np.round(corr, 3)} ({np.linalg.norm(corr) * 100:.1f} cm)')
-        if np.linalg.norm(corr) > self.max_corr:
-            self.get_logger().warn(
-                f'Correction larger than max_correction={self.max_corr} m - probably a '
-                'wrong detection; keeping the head-camera position.')
-            return head_fixed, err
-        err = m.go_to(new, self.offset, wrist=self.wrist)
-        return new, err
+        return new, self.motion.go_to(new, self.offset, wrist=self.wrist)
+
+    def publish_target(self, tag_fixed):
+        out = PointStamped()
+        out.header.frame_id = self.motion.fixed
+        out.header.stamp = self.get_clock().now().to_msg()
+        out.point.x, out.point.y, out.point.z = (float(c) for c in tag_fixed)
+        self.target_pub.publish(out)
+        self.get_logger().info('Published pregrasp/target - grasp node may proceed.')
 
     def run(self, tag_fixed):
         m = self.motion
@@ -123,12 +123,7 @@ class Pregrasp(Node):
             self.get_logger().info(
                 f'DONE ({self.approach}). Gripper-to-pregrasp error in base_link (m): '
                 f'{np.round(err, 3)}')
-            out = PointStamped()
-            out.header.frame_id = m.fixed
-            out.header.stamp = self.get_clock().now().to_msg()
-            out.point.x, out.point.y, out.point.z = (float(c) for c in tag_fixed)
-            self.target_pub.publish(out)
-            self.get_logger().info('Published pregrasp/target - grasp node may proceed.')
+            self.publish_target(tag_fixed)
         except Exception as e:
             self.get_logger().error(f'Pregrasp aborted: {e}')
         finally:
@@ -136,16 +131,7 @@ class Pregrasp(Node):
 
 
 def main(args=None):
-    rclpy.init(args=args)
-    node = Pregrasp()
-    try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        node.motion.stop()
-        node.destroy_node()
-        rclpy.shutdown()
+    run_node(Pregrasp, args)
 
 
 if __name__ == '__main__':

@@ -1,4 +1,4 @@
-"""Reusable Stretch motion primitives shared by pregrasp, grasp, steep_tea, etc.
+"""Reusable Stretch motion primitives shared by pregrasp, grasp, steep_tea, pour_milk, etc.
 
 Nothing here is a Node. Both classes wrap an existing node, so a future
 orchestrator can create ONE node and hand it to several behaviors:
@@ -10,6 +10,9 @@ orchestrator can create ONE node and hand it to several behaviors:
   TargetSampler  - collects N samples of a PointStamped topic (e.g.
                    orange_block/position, cup/position), stores them in the fixed
                    frame so they survive base motion, and returns the median.
+  refine_target  - re-measure a target with a second (gripper-camera) sampler and
+                   accept it only if it is close to the first estimate.
+  run_node       - standard main(): init, spin, stop the base, shut down.
 
 All blocking calls (move_joints, drive, go_to) must run on a worker thread,
 not in a subscription callback, since they wait on futures while the node spins.
@@ -25,6 +28,7 @@ import threading
 import time
 
 import numpy as np
+import rclpy
 from builtin_interfaces.msg import Duration
 from control_msgs.action import FollowJointTrajectory
 from geometry_msgs.msg import PointStamped, Twist
@@ -172,6 +176,16 @@ class StretchMotion:
             time.sleep(0.05)
         t, q = tf.transform.translation, tf.transform.rotation
         return np.array([t.x, t.y, t.z]), quat_to_matrix(q.x, q.y, q.z, q.w)
+
+    def to_fixed(self, p_base):
+        """base_link point -> fixed frame (fresh TF)."""
+        t, R = self._tf(self.fixed, self.base_frame, fresh=True)
+        return R @ np.asarray(p_base, float) + t
+
+    def wrist(self):
+        """Current (pitch, yaw, roll), e.g. to keep the wrist as it is in go_to()."""
+        return tuple(self.joints[n] for n in
+                     ('joint_wrist_pitch', 'joint_wrist_yaw', 'joint_wrist_roll'))
 
     def in_base(self, p_fixed):
         t, R = self._tf(self.base_frame, self.fixed, fresh=True)
@@ -383,11 +397,14 @@ class TargetSampler:
     Blocking mode (`on_ready=None`): idle until `collect()` is called from a
     worker thread, which returns the median of the next `n` samples (or None on
     timeout).
+
+    `dz` is added to every sample's height in the fixed frame, e.g. to turn the
+    rim point a localizer publishes into the object's centre.
     """
 
-    def __init__(self, node, motion, topic, n, on_ready=None):
+    def __init__(self, node, motion, topic, n, on_ready=None, dz=0.0):
         self.node, self.motion, self.n, self.on_ready = node, motion, n, on_ready
-        self.topic = topic
+        self.topic, self.dz = topic, float(dz)
         self.samples = []
         self.started = on_ready is None    # blocking mode: ignore messages until collect()
         self.skip = 0
@@ -429,10 +446,51 @@ class TargetSampler:
                 hint = ' (real robot: launch stretch_driver with broadcast_odom_tf:=True)'
             self.node.get_logger().warn(f'TF failed: {e}{hint}', throttle_duration_sec=2.0)
             return
-        self.samples.append(R @ [msg.point.x, msg.point.y, msg.point.z] + t)
+        self.samples.append(R @ [msg.point.x, msg.point.y, msg.point.z] + t
+                            + [0.0, 0.0, self.dz])
         if len(self.samples) >= self.n:
             self.started = True
             self.median = np.median(np.array(self.samples), axis=0)
             self.done.set()
             if self.on_ready is not None:
                 threading.Thread(target=self.on_ready, args=(self.median,), daemon=True).start()
+
+
+def refine_target(node, sampler, head_fixed, timeout, max_correction, what='target'):
+    """Re-measure with `sampler` (gripper camera); returns the new position or None.
+
+    None (keep the head-camera estimate) when nothing arrives within `timeout` s or
+    the new position is more than `max_correction` m away (probably a wrong detection).
+    """
+    log = node.get_logger()
+    log.info(f'Refining the {what} with the gripper camera ({sampler.topic}, '
+             f'{sampler.n} samples)...')
+    new = sampler.collect(timeout=timeout)
+    if new is None:
+        log.warn(f'No gripper-camera {what} position (is the /gripper localizer running '
+                 f'and does it see the {what}?) - keeping the head-camera position.')
+        return None
+    corr = new - head_fixed
+    log.info(f'Gripper camera: {np.round(new, 3)}, correction {np.round(corr, 3)} '
+             f'({np.linalg.norm(corr) * 100:.1f} cm)')
+    if np.linalg.norm(corr) > max_correction:
+        log.warn(f'Correction larger than max_correction={max_correction} m - probably a '
+                 'wrong detection; keeping the head-camera position.')
+        return None
+    return new
+
+
+def run_node(node_cls, args=None):
+    """Standard main(): create `node_cls()`, spin, stop the base on exit."""
+    rclpy.init(args=args)
+    node = node_cls()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        motion = getattr(node, 'motion', None) or getattr(node, 'm', None)
+        if motion is not None and rclpy.ok():   # Ctrl-C already shut the context down
+            motion.stop()
+        node.destroy_node()
+        rclpy.try_shutdown()

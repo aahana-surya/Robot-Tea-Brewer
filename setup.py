@@ -30,6 +30,7 @@ setup(
             'pregrasp = robot_tea_brewer.pregrasp:main',
             'grasp = robot_tea_brewer.grasp:main',
             'steep_tea = robot_tea_brewer.steep_tea:main',
+            'pour_milk = robot_tea_brewer.pour_milk:main',
             'yolo_basic = robot_tea_brewer.yolo_basic:main',
             'yolo_world_localizer = robot_tea_brewer.yolo_world_localizer:main',
         ],

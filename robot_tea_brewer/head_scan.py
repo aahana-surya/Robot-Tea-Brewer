@@ -1,59 +1,178 @@
-"""ROS 2 node: sweep the Stretch head pan/tilt until the localizer sees the target.
+"""ROS 2 node: sweep the Stretch head pan/tilt and point it at the target.
 
 Default target: the orange block published by yolo_world_localizer on
 `orange_block/position`. Override with `-p target_topic:=<topic>`.
+
+It does NOT stop at the first detection: YOLO-World sometimes gives the wrong
+label (e.g. the paper cup reported as the milk pitcher when the pitcher itself is
+not in view), and stopping there would leave the head looking at the wrong
+object. Instead it
+  1. visits every waypoint and waits there until the localizer has finished
+     `looks` detection cycles on images taken after the head stopped (counted on
+     its annotated image, published once per cycle with the camera image's stamp;
+     at most `max_dwell` s). This adapts to the localizer's speed - in the sim with
+     both localizers on the CPU a cycle can take ~9 s instead of `period` 2 s.
+     Detections whose image stamp lies in that window count for the waypoint,
+  2. groups the detections by position (`cluster_radius`; base_link, the base
+     does not move during a scan),
+  3. drops groups at a spot where an `exclude_topics` target (e.g. cup/position
+     when looking for the pitcher) was seen MORE often - that spot is probably
+     the other object,
+  4. picks the group with the most detections (at least `min_hits`) and points
+     the head back at the waypoint that saw it most often.
+Then it logs 'Target localized ...' (tools/run_pipeline.sh waits for that), or
+'Scan finished, target not found.'
+
+`-p full_sweep:=false` restores the old behaviour (stop at the first detection).
 """
+import time
+
+import numpy as np
 import rclpy
+from builtin_interfaces.msg import Duration
 from control_msgs.action import FollowJointTrajectory
 from geometry_msgs.msg import PointStamped
-from builtin_interfaces.msg import Duration
 from rclpy.action import ActionClient
 from rclpy.node import Node
+from sensor_msgs.msg import Image
 from trajectory_msgs.msg import JointTrajectoryPoint
+
+
+def cluster(points, radius):
+    """Greedy clustering: list of index lists, each within `radius` of its running mean."""
+    groups, means = [], []
+    for i, p in enumerate(points):
+        for g, m in zip(groups, means):
+            if np.linalg.norm(p - m) <= radius:
+                g.append(i)
+                m[:] = np.mean([points[j] for j in g], axis=0)
+                break
+        else:
+            groups.append([i])
+            means.append(np.array(p, float))
+    return groups, means
 
 
 class HeadScan(Node):
     def __init__(self):
         super().__init__('head_scan')
-        self.declare_parameter('target_topic', 'orange_block/position')
-        self.declare_parameter('action_name', '/stretch_controller/follow_joint_trajectory')
-        self.declare_parameter('pan_center', -1.1)  # rad; 0 = straight ahead, negative = right (table side)
-        self.declare_parameter('pan_range', 0.5)    # sweep +/- this much
-        self.declare_parameter('pan_steps', 5)
-        self.declare_parameter('tilts', [-0.8, -1.0])  # rad; more negative = looks further down
-        self.declare_parameter('move_time', 2.0)    # s per move
-        self.declare_parameter('dwell', 1.5)        # s to let the localizer look
+        d = self.declare_parameter
+        d('target_topic', 'orange_block/position')
+        d('action_name', '/stretch_controller/follow_joint_trajectory')
+        d('pan_center', -1.1)       # rad; 0 = straight ahead, negative = right (table side)
+        d('pan_range', 0.5)         # sweep +/- this much
+        d('pan_steps', 5)
+        d('tilts', [-0.8, -1.0])    # rad; more negative = looks further down
+        d('move_time', 2.0)         # s per move
+        d('dwell', 3.0)             # s per waypoint when no annotated images arrive
+        d('annotated_topic', 'yolo_world/annotated_image')   # one per localizer cycle
+        d('looks', 2)               # localizer cycles per waypoint
+        d('max_dwell', 30.0)        # s, give up waiting for `looks` cycles
+        d('full_sweep', True)       # False: stop at the first detection (old behaviour)
+        d('cluster_radius', 0.05)   # m, detections closer than this are the same object
+        d('min_hits', 2)            # detections a group needs to count as the target
+        # other localizer topics whose objects can be mistaken for the target
+        d('exclude_topics', [''])
 
-        p = self.get_parameter
-        c, r, n = p('pan_center').value, p('pan_range').value, p('pan_steps').value
+        p = lambda n: self.get_parameter(n).value  # noqa: E731
+        c, r, n = p('pan_center'), p('pan_range'), p('pan_steps')
         pans = [c - r + 2 * r * i / (n - 1) for i in range(n)]
         self.waypoints = []
-        for k, tilt in enumerate(p('tilts').value):
+        for k, tilt in enumerate(p('tilts')):
             row = pans if k % 2 == 0 else pans[::-1]  # zig-zag
             self.waypoints += [(pan, tilt) for pan in row]
 
-        self.found = False
+        self.full_sweep = p('full_sweep')
+        self.radius, self.min_hits = p('cluster_radius'), p('min_hits')
+        self.target = p('target_topic')
+        self.hits = []          # (xyz, waypoint index) for the target
+        self.excluded = []      # xyz of other targets
+        self.windows = []       # (t_start, t_end or None, waypoint index), wall time
+        self.done = False
         self.i = 0
-        self.client = ActionClient(self, FollowJointTrajectory, p('action_name').value)
-        self.create_subscription(PointStamped, p('target_topic').value, self.on_found, 10)
+        self.client = ActionClient(self, FollowJointTrajectory, p('action_name'))
+        self.create_subscription(PointStamped, self.target, self.on_target, 10)
+        for t in p('exclude_topics'):
+            if t:
+                self.create_subscription(PointStamped, t, self.on_excluded, 10)
+        self.looks, self.seen = p('looks'), 0
+        self.got_images = False     # localizer annotated images seen at all
+        self.create_subscription(Image, p('annotated_topic'), self.on_image, 1)
         self.timer = None
         self.get_logger().info('Waiting for trajectory action server...')
         self.client.wait_for_server()
         self.next_waypoint()
 
-    def on_found(self, _msg):
-        if not self.found:
-            self.found = True
-            self.get_logger().info('Target localized - stopping scan.')
+    # ---------- detections ----------
+    @staticmethod
+    def stamp_s(msg):
+        """Image time of a detection; arrival time if the stamp is on another clock."""
+        t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        return t if abs(time.time() - t) < 60.0 else time.time()
 
-    def next_waypoint(self):
-        if self.found:
+    def window_of(self, t):
+        for start, end, idx in self.windows:
+            if start <= t and (end is None or t <= end):
+                return idx
+        return None
+
+    def on_target(self, msg):
+        if self.done:
             return
-        if self.i >= len(self.waypoints):
-            self.get_logger().warn('Scan finished, target not found.')
+        if not self.full_sweep:
+            self.finish(f'Target localized - stopping scan ({self.target}).')
             return
-        pan, tilt = self.waypoints[self.i]
-        self.i += 1
+        idx = self.window_of(self.stamp_s(msg))
+        if idx is None:
+            return              # image taken while the head was moving
+        self.hits.append((np.array([msg.point.x, msg.point.y, msg.point.z]), idx))
+
+    def on_excluded(self, msg):
+        if not self.done and self.window_of(self.stamp_s(msg)) is not None:
+            self.excluded.append(np.array([msg.point.x, msg.point.y, msg.point.z]))
+
+    # ---------- result ----------
+    def finish(self, text, warn=False):
+        self.done = True
+        (self.get_logger().warn if warn else self.get_logger().info)(text)
+
+    def pick(self):
+        """Best (mean xyz, waypoint index, hits) or None."""
+        log = self.get_logger()
+        if not self.hits:
+            return None
+        pts = [h[0] for h in self.hits]
+        groups, means = cluster(pts, self.radius)
+        best = None
+        for g, m in zip(groups, means):
+            n_other = sum(np.linalg.norm(e - m) <= self.radius for e in self.excluded)
+            views = [self.hits[j][1] for j in g]
+            log.info(f'  candidate {np.round(m, 3)}: {len(g)} hits from waypoints '
+                     f'{sorted(set(views))}, {n_other} hits of excluded targets there')
+            if n_other > len(g):
+                log.info('    -> dropped: probably another object')
+                continue
+            if len(g) < self.min_hits:
+                continue
+            if best is None or len(g) > best[2]:
+                best = (m, max(set(views), key=views.count), len(g))
+        return best
+
+    def conclude(self):
+        best = self.pick()
+        if best is None:
+            self.finish('Scan finished, target not found.', warn=True)
+            return
+        m, idx, n = best
+        pan, tilt = self.waypoints[idx]
+        self.get_logger().info(
+            f'Best: {np.round(m, 3)} ({n} hits) - pointing the head back to pan {pan:.2f}, '
+            f'tilt {tilt:.2f}')
+        self.send_head(pan, tilt, lambda _fut: self.finish(
+            f'Target localized at {np.round(m, 3)} (base_link, {n} hits) ({self.target}).'))
+
+    # ---------- motion ----------
+    def send_head(self, pan, tilt, on_done):
         goal = FollowJointTrajectory.Goal()
         goal.trajectory.joint_names = ['joint_head_pan', 'joint_head_tilt']
         pt = JointTrajectoryPoint(positions=[pan, tilt])
@@ -61,22 +180,53 @@ class HeadScan(Node):
         pt.time_from_start = Duration(sec=int(t), nanosec=int((t % 1) * 1e9))
         goal.trajectory.points = [pt]
         self.get_logger().info(f'Head -> pan {pan:.2f}, tilt {tilt:.2f}')
-        self.client.send_goal_async(goal).add_done_callback(self.on_accepted)
 
-    def on_accepted(self, fut):
-        handle = fut.result()
-        if not handle.accepted:
-            self.get_logger().error('Goal rejected')
+        def accepted(fut):
+            handle = fut.result()
+            if not handle.accepted:
+                self.finish('Goal rejected', warn=True)
+                return
+            handle.get_result_async().add_done_callback(on_done)
+        self.client.send_goal_async(goal).add_done_callback(accepted)
+
+    def next_waypoint(self):
+        if self.done:
             return
-        handle.get_result_async().add_done_callback(self.on_done)
+        if self.i >= len(self.waypoints):
+            self.conclude()
+            return
+        pan, tilt = self.waypoints[self.i]
+        self.i += 1
+        self.send_head(pan, tilt, self.on_arrived)
 
-    def on_done(self, _fut):
-        # dwell so the detector can process a few frames, then move on
-        self.timer = self.create_timer(self.get_parameter('dwell').value, self.on_dwell)
+    def on_arrived(self, _fut):
+        # look from here until `looks` localizer cycles ran on images taken from here
+        # (or `max_dwell` s; `dwell` s if the localizer's images never arrive)
+        self.windows.append((time.time(), None, self.i - 1))
+        self.seen = 0
+        wait = self.get_parameter('max_dwell' if self.got_images else 'dwell').value
+        self.timer = self.create_timer(wait, self.on_dwell)
 
-    def on_dwell(self):
+    def on_image(self, msg):
+        self.got_images = True
+        if self.done or not self.windows or self.windows[-1][1] is not None:
+            return              # not dwelling
+        t = self.stamp_s(msg)
+        if t < self.windows[-1][0]:
+            return              # image taken before the head stopped here
+        self.seen += 1
+        if self.seen >= self.looks:
+            # the cycle's detections were published just before its annotated image
+            self.on_dwell(end=t + 1e-3)
+
+    def on_dwell(self, end=None):
+        if self.timer is None:
+            return
         self.timer.cancel()
         self.destroy_timer(self.timer)
+        self.timer = None
+        start, _, idx = self.windows[-1]
+        self.windows[-1] = (start, end if end is not None else time.time(), idx)
         self.next_waypoint()
 
 
@@ -89,7 +239,7 @@ def main(args=None):
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()   # Ctrl-C may already have shut the context down
 
 
 if __name__ == '__main__':

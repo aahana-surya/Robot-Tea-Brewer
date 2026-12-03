@@ -116,6 +116,7 @@ table height, not ~0):
 ```bash
 ros2 topic echo /orange_block/position
 ros2 topic echo /gripper/orange_block/position
+ros2 topic echo /milk_pitcher/position   # milk pitcher rim centre (also /cup/position)
 ```
 
 #### Useful parameters
@@ -167,9 +168,13 @@ from the pregrasp roll after lifting the bag (`-p carry_wrist:=false` to skip, `
 
 ### Run the whole pipeline with one script
 `tools/run_pipeline.sh` starts the nodes in order from a single terminal, so you don't
-need one terminal per node: head + gripper `yolo_world_localizer` and `head_scan` (block)
--> `pregrasp` -> `grasp` -> `head_scan` (cup) -> `steep_tea`. It waits for each stage to
-report success before starting the next one.
+need one terminal per node. After starting the head + gripper `yolo_world_localizer` it
+runs two phases, each `head_scan` (object) -> `pregrasp` -> `grasp` -> `head_scan` (cup) ->
+cup step:
+- `tea`: the tea bag (`object:=tea_bag`), then `steep_tea`,
+- `milk`: the milk pitcher (`object:=pitcher`), then `pour_milk` (pours, puts it back).
+
+It waits for each stage to report success before starting the next one.
 
 Prerequisites: build the package (`colcon build --packages-select robot_tea_brewer` from
 `~/ros2_ws`) and start the simulator or the robot driver + cameras yourself first (see
@@ -181,20 +186,25 @@ above). Make sure no old copies of these nodes are still running.
 
 | Flag | Effect |
 |---|---|
-| `--real` | Real-robot settings: `platform:=robot` on the localizers, `use_sim_time:=false` on `pregrasp`, `grasp`, `steep_tea` |
-| `--until STAGE` | Stop after `scan`, `pregrasp`, `grasp` or `steep` (default: `steep`, i.e. everything) |
+| `--real` | Real-robot settings: `platform:=robot` on the localizers, `use_sim_time:=false` on `pregrasp`, `grasp`, `steep_tea`, `pour_milk` |
+| `--only PHASE` | Run just `tea` or `milk` (default: `tea`, then `milk`) |
+| `--until STAGE` | Stop after `scan`, `pregrasp`, `grasp` or `cup` (`steep` / `pour` also work) of the first phase that runs (default: everything) |
 | `--show` | Open the OpenCV detection windows of the localizers |
+| `--loc-logs` | Stream all localizer output to the terminal (default: only their warnings / errors; the full logs are always in the log files) |
 | `--help` | Print usage |
 
 Examples:
 ```bash
 ./run_pipeline.sh                          # full run in the simulator
 ./run_pipeline.sh --real                   # full run on the robot
-./run_pipeline.sh --until grasp            # test everything except steeping
+./run_pipeline.sh --until grasp            # tea bag up to the grasp
+./run_pipeline.sh --only milk              # just the milk: pitcher + pour
+./run_pipeline.sh --only milk --until grasp
 ./run_pipeline.sh --real --show --until pregrasp
 ```
 
-Output from each node is shown with a `[node]` prefix and also saved to
+Output from each node is shown with a coloured `[node]` prefix (localizers: warnings and errors
+only, unless `--loc-logs`) and also saved in full to
 `~/ros2_ws/log/pipeline/<timestamp>/<node>.log`. A successful run ends with
 `### PIPELINE COMPLETE`; if a stage aborts, times out or its node dies, the script prints
 `### PIPELINE FAILED at stage: ...` with the log to check and shuts everything down.
@@ -204,12 +214,52 @@ Notes:
 - `pregrasp` is kept running during `grasp`, because `grasp` reads the latched
   `pregrasp/target` it publishes. For that reason there is no way to start from `grasp`;
   run the later nodes by hand if you only want to test them.
-- Stage timeouts (180 s for the scans, 300 s for the motion stages) are set in the
-  `wait_for` calls in the script.
+- `grasp` is kept running until the end of its phase, because `pour_milk` reads the
+  latched `grasp/grasped` to put the pitcher back.
+- The cup step counts as done when the node logs `<node> FINISHED.` (after the bag
+  release / after putting the pitcher back), and as failed on `<node> aborted`.
+- `head_scan` sweeps all waypoints (two localizer cycles each) and then points the
+  head at the best detection (not the first one); the pitcher scan ignores spots where the cup was seen more
+  often, and the cup scans ignore spots where the pitcher was.
+- Stage timeouts (420 s for the scans: a scan waits for two localizer cycles per waypoint, 300 s for pregrasp / grasp, 400 s for the cup
+  step) are set in the `wait_for` calls in the script.
+After the last dip, `steep_tea` (`release`, default on; `-p release:=false` to keep holding
+the bag) leaves the bag in the cup with the handle hanging outside: it lowers the bag back
+in (`release_depth`, 0.07 m), slowly moves the handle `cup_radius + release_margin`
+(0.045 + 0.025 m) from the cup axis, lowers it to `release_height` (0.05 m) above the rim,
+opens the gripper over `release_open_time` (2 s) and raises the empty gripper `retreat_up`
+(0.08 m). `release_side`: `near` (default) retracts the arm so the handle goes over the rim
+on the robot's side and the gripper never passes over the cup; `front` / `back` drive the
+base along +x / -x instead. `release_time` (4 s) sets how slow each release move is.
+Note that in the sim the bag, string and handle are one rigid body, so the bag tilts
+against the cup wall instead of the string bending over the rim.
+
+### Pour milk (milk pitcher)
+Same pregrasp / grasp steps as the tea bag, with `-p object:=pitcher` (side grasp around
+the body, 3 cm below the rim, wrist level, pitcher kept upright; see `objects.py`), then
+`pour_milk` instead of `steep_tea`. Run with the yolo_world terminals above (the head
+localizer publishes `milk_pitcher/position`; `head_scan --ros-args -p
+target_topic:=milk_pitcher/position` to look for it):
+```bash
+ros2 run robot_tea_brewer pregrasp --ros-args -p object:=pitcher
+ros2 run robot_tea_brewer grasp --ros-args -p object:=pitcher
+ros2 run robot_tea_brewer pour_milk          # start once the pitcher is lifted
+# dry run: -p execute:=false     real robot: add -p use_sim_time:=false to all three
+```
+`pour_milk` holds the pitcher `pour_dx` (0.04 m) beside the cup axis, on the side it
+came from, with the grasp centre `pour_height` (0.09 m) above the rim. It then rolls the
+wrist slowly (`pour_angle` 1.9 rad in `pour_steps` 8 steps over `pour_time` 8 s), holds
+`pour_hold` (3 s), turns the pitcher upright and (`place_back`, default on) puts it back
+where `grasp` picked it up (`grasp/grasped`, so keep the grasp node running).
+The pitcher's handle must not face the robot or point along base x (a finger would hit
+it). In the sim scene it faces away from the robot, so the pour goes over the side of the
+rim, not the spout.
 
 ### Code layout
 `stretch_motion.py` holds the shared motion code (`StretchMotion`, `TargetSampler`,
-`plan_hover`); `pregrasp.py`, `grasp.py` and `steep_tea.py` are thin scripts on top of it.
+`plan_hover`, `refine_target`, `run_node`); `objects.py` the per-object presets
+(`-p object:=tea_bag|pitcher`) for `pregrasp.py` / `grasp.py`; `cup_task.py` the shared
+"carry it over the cup" node that `steep_tea.py` and `pour_milk.py` build on.
 
 ### Make the scene.xml:
 ```bash

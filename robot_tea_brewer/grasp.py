@@ -1,8 +1,17 @@
-"""ROS 2 node: pick up the orange object once the gripper is at the pregrasp pose.
+"""ROS 2 node: pick up the object once the gripper is at the pregrasp pose.
 
-Default target: the orange tea-bag handle lying flat on the table, long axis
+`-p object:=tea_bag` (default) or `-p object:=pitcher` sets the defaults below
+(approach, sizes, carry wrist; see objects.py) - use the same as for pregrasp.
+
+tea_bag: the orange tea-bag handle lying flat on the table, long axis
 along base x. It is gripped at its neck: 14 mm wide (y) x 14 mm thick (z)
 (`obj_width` / `obj_height`), centre `grasp_depth` below its top face.
+pitcher: gripped from the side around the body, 3 cm below the rim, and kept
+upright (no carry roll).
+
+When done (lifted, wrist in carry pose) it publishes where the grasp centre was
+when the gripper closed (fixed frame, latched) on `grasp/grasped`: pour_milk puts
+the object back there.
 
 Waits for `pregrasp/target` (latched PointStamped in the fixed frame, published
 by the `pregrasp` node when it is done). Use the same `approach` as pregrasp.
@@ -18,7 +27,7 @@ so the fingers close along base y, ACROSS the handle:
      rolls it `carry_roll_delta` (-270 deg, i.e. the +90 pose the long way round) from the pregrasp roll, ready for `steep_tea`, which keeps the wrist
      as it finds it.
 
-approach:=side - gripper level, for an upright block: sets the lift to grasp
+approach:=side - gripper level, for an upright object: sets the lift to grasp
 height while `standoff` short, extends straight in (`insert_depth` past the
 centre), closes and lifts.
 
@@ -29,12 +38,13 @@ import threading
 import time
 
 import numpy as np
-import rclpy
 from geometry_msgs.msg import PointStamped
 from rclpy.node import Node
 
+from robot_tea_brewer.objects import object_preset
 from robot_tea_brewer.stretch_motion import (
-    EXT_RANGE, LATCHED, LIFT_RANGE, StretchMotion, declare_motion_parameters, sim_time_overrides)
+    EXT_RANGE, LATCHED, LIFT_RANGE, StretchMotion, declare_motion_parameters, run_node,
+    sim_time_overrides)
 
 GRIPPER = 'joint_gripper_finger_left'   # works in sim and on the real robot
 
@@ -44,15 +54,17 @@ class Grasp(Node):
         super().__init__('grasp', parameter_overrides=sim_time_overrides())
         declare_motion_parameters(self)   # fixed_frame is taken from the target message
         d = self.declare_parameter
+        obj = object_preset(self)
         d('target_topic', 'pregrasp/target')
+        d('grasped_topic', 'grasp/grasped')
         d('execute', True)
         # gripped part, metres: width across the fingers, height (vertical extent)
-        d('obj_width', 0.014)        # handle neck (sim, 1.75x CAD scale)
-        d('obj_height', 0.014)       # handle thickness, lying flat
-        d('grasp_depth', 0.007)      # m, grasp centre below the top (= mid-height)
+        d('obj_width', obj['obj_width'])
+        d('obj_height', obj['obj_height'])
+        d('grasp_depth', obj['grasp_depth'])   # m, grasp centre below the top
         d('max_xy_err', 0.015)       # m, abort if the gripper is further off the block
         d('table_clearance', 0.004)  # m, keep grasp centre this far above the block bottom
-        approach = d('approach', 'top').value       # 'top' or 'side', as in pregrasp
+        approach = d('approach', obj['approach']).value   # 'top' or 'side', as in pregrasp
         if approach not in ('side', 'top'):
             raise ValueError(f"approach must be 'side' or 'top', got {approach!r}")
         self.approach = approach
@@ -61,7 +73,7 @@ class Grasp(Node):
         # side: push the grasp centre this far PAST the block centre along the arm.
         # link_grasp_center sits near the fingertips, so without this only the tips
         # touch the block.
-        d('insert_depth', 0.02)
+        d('insert_depth', obj['insert_depth'])
         d('wrist_yaw', 0.0)
         # top: roll 90 deg so the fingers close along base y, across a handle lying
         # along base x (use 0.0 if the object's narrow side is along x)
@@ -74,7 +86,7 @@ class Grasp(Node):
         d('gripper_close', -0.2)     # past contact -> squeezes the block
         d('miss_margin', 0.01)       # closed within this of gripper_close = missed the block
         d('lift_height', 0.10)       # m to raise the block after grasping
-        d('carry_wrist', True)       # after lifting, re-orient the wrist for steeping
+        d('carry_wrist', obj['carry_wrist'])   # after lifting, re-orient the wrist for steeping
         d('carry_pitch', 0.0)        # rad, level wrist
         d('carry_roll_delta', -4.71) # rad, roll relative to the roll after pregrasp (-270 deg = same pose as +90, other way round)
         d('approach_secs', 4.0)
@@ -87,6 +99,7 @@ class Grasp(Node):
         self.m = StretchMotion(self)
         self.started = False
         self.create_subscription(PointStamped, g('target_topic'), self.on_target, LATCHED)
+        self.grasped_pub = self.create_publisher(PointStamped, g('grasped_topic'), LATCHED)
         self.get_logger().info(
             f'Waiting for {g("target_topic")} from pregrasp '
             f'({"EXECUTE" if self.execute else "DRY RUN"})...')
@@ -170,6 +183,13 @@ class Grasp(Node):
             self.m.move_joints(['wrist_extension'], [p['ext_target']],
                              secs=g('approach_secs'))
 
+    def publish_grasped(self, p_fixed):
+        out = PointStamped()
+        out.header.frame_id = self.m.fixed
+        out.header.stamp = self.get_clock().now().to_msg()
+        out.point.x, out.point.y, out.point.z = (float(c) for c in p_fixed)
+        self.grasped_pub.publish(out)
+
     def run(self, target_fixed):
         g = lambda n: self.get_parameter(n).value  # noqa: E731
         try:
@@ -207,6 +227,7 @@ class Grasp(Node):
             self.m.move_joints([GRIPPER], [g('gripper_close')])
             time.sleep(1.0)
             closed = self.m.joints.get(GRIPPER)
+            grasped_at = self.m.to_fixed(self.m.grasp_in_base())   # where the object stands
             # 5. lift
             self.m.move_joints(['joint_lift'],
                              [min(lift_cmd + g('lift_height'), LIFT_RANGE[1])])
@@ -228,20 +249,14 @@ class Grasp(Node):
                     f'{self.m.joints["joint_wrist_pitch"]:.2f}, '
                     f'roll {self.m.joints["joint_wrist_roll"]:.2f}')
             self.get_logger().info(f'DONE. Block grasped and lifted (gripper {closed}).')
+            # last: the next node (steep_tea / pour_milk) may start moving on this
+            self.publish_grasped(grasped_at)
         except Exception as e:
             self.get_logger().error(f'Grasp aborted: {e}')
 
 
 def main(args=None):
-    rclpy.init(args=args)
-    node = Grasp()
-    try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        node.destroy_node()
-        rclpy.shutdown()
+    run_node(Grasp, args)
 
 
 if __name__ == '__main__':
