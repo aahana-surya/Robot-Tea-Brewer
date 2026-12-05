@@ -17,7 +17,7 @@ body, wrist level, fingers closing along base x, pitcher upright). Then:
      the rim. Nothing but the wrist moves during the pour, so this fixes how far
      beside the cup the pitcher can be: the further it tilts, the closer to the
      cup it has to start (at 2.4 rad the lip swings back past the pitcher axis).
-  2. pours: rolls the wrist in `pour_steps` steps over `pour_time` s up to
+  2. pours: rolls the wrist in one smooth move over `pour_time` s up to
      `pour_angle`, tilting the pitcher's top toward the cup, holds `pour_hold` s,
      then turns it upright again over `return_time` s. No base or lift motion.
      Before moving, the roll is checked so that no part of the pitcher comes
@@ -104,13 +104,12 @@ class PourMilk(CupTask):
         super().__init__('pour_milk', refine=False)
         d = self.declare_parameter
         p = OBJECTS['pitcher']
-        d('cup_correction', [-0.01, -0.01, 0.0])   # m, base_link, added to the head estimate
+        d('cup_correction', [-0.03, -0.01, 0.0])   # m, base_link, added to the head estimate
         d('pour_side', 'left')        # left | right | auto | front | back (see docstring)
         d('approach_up', 0.05)        # m higher while driving past / away from the cup
         d('pour_angle', 2.0)          # rad of tilt (~115 deg); more = pitcher closer to the cup
         d('lip_dx', 0.025)            # m, lip from the cup axis at full tilt (pitcher side)
-        d('lip_height', 0.05)         # m, lip above the rim at full tilt
-        d('pour_steps', 8)
+        d('lip_height', 0.15)         # m, lip above the rim at full tilt
         d('pour_time', 8.0)           # s to tilt from upright to pour_angle (slow)
         d('pour_hold', 3.0)           # s at full tilt
         d('return_time', 3.0)         # s back to upright
@@ -216,14 +215,18 @@ class PourMilk(CupTask):
         if not ROLL_RANGE[0] <= full <= ROLL_RANGE[1]:
             raise RuntimeError(f'pour roll {full:.2f} outside {ROLL_RANGE} '
                                f'(start roll {roll0:.2f})')
-        n = max(int(g('pour_steps')), 1)
-        log.info(f'Pouring: roll {roll0:.2f} -> {full:.2f} in {n} steps over {g("pour_time")} s')
-        for k in range(1, n + 1):
-            m.move_joints(['joint_wrist_roll'], [roll0 + (full - roll0) * k / n],
-                          secs=g('pour_time') / n)
+        # one smooth move; the real driver takes its speed from the velocity, not
+        # from the goal time
+        speed = g('pour_angle') / max(g('pour_time'), 0.1)
+        log.info(f'Pouring: roll {roll0:.2f} -> {full:.2f} at {speed:.2f} rad/s '
+                 f'(~{g("pour_time")} s)')
+        # no settle wait: the loaded roll can stop just short and creep (see grasp close)
+        m.move_joints(['joint_wrist_roll'], [full], secs=g('pour_time'), velocities=[speed],
+                      settle=False)
         time.sleep(g('pour_hold'))
         log.info('Pouring done - turning the pitcher upright')
-        m.move_joints(['joint_wrist_roll'], [roll0], secs=g('return_time'))
+        m.move_joints(['joint_wrist_roll'], [roll0], secs=g('return_time'),
+                      velocities=[g('pour_angle') / max(g('return_time'), 0.1)])
 
     def place_back(self):
         g, m, log = self.g, self.motion, self.get_logger()

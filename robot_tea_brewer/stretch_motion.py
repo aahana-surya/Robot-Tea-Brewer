@@ -199,11 +199,27 @@ class StretchMotion:
         return t[:2], R
 
     # ---------- joints ----------
-    def move_joints(self, names, positions, secs=3.0):
+    def move_joints(self, names, positions, secs=3.0, settle=True, velocities=None,
+                    result_timeout=None):
+        """Send one goal and wait for the action result; then (settle) wait until
+        the joints are at the target or have stalled. settle=False skips that wait,
+        for a chain of small steps where a loaded joint lagging a bit is fine.
+
+        The real stretch_driver ignores `secs` in position/navigation mode and moves
+        each joint at its default speed unless `velocities` (per joint, rad/s or m/s)
+        is given; the MuJoCo driver ignores `velocities` for arm joints.
+
+        The real driver only finishes a goal once the joint is within tolerance or
+        its goal timeout (~10 s) runs out, so a joint that stalls on purpose (the
+        gripper squeezing an object) blocks that long. `result_timeout` (wall s)
+        stops waiting for the result then; the goal is not cancelled, and the next
+        goal preempts it without stopping the motion."""
         goal = FollowJointTrajectory.Goal()
         goal.trajectory.joint_names = names
         pt = JointTrajectoryPoint(positions=[float(x) for x in positions])
         pt.time_from_start = Duration(sec=int(secs), nanosec=int((secs % 1) * 1e9))
+        if velocities is not None:
+            pt.velocities = [float(abs(v)) for v in velocities]
         goal.trajectory.points = [pt]
         self.log.info(f'Move {dict(zip(names, np.round(positions, 3)))}')
         gh_fut = self.client.send_goal_async(goal)
@@ -213,9 +229,15 @@ class StretchMotion:
         if not gh.accepted:
             raise RuntimeError('trajectory goal rejected')
         res_fut = gh.get_result_async()
+        t0 = time.monotonic()
         while not res_fut.done():
+            if result_timeout is not None and time.monotonic() - t0 > result_timeout:
+                self.log.info(f'Not waiting longer for {names} (result_timeout '
+                              f'{result_timeout} s)')
+                break
             time.sleep(0.05)
-        self.wait_settled(names, positions)
+        if settle:
+            self.wait_settled(names, positions)
         time.sleep(0.4)  # server rejects goals sent <0.2 s apart
 
     def wait_settled(self, names, positions, timeout=30.0, stall_secs=1.5):
@@ -400,11 +422,17 @@ class TargetSampler:
 
     `dz` is added to every sample's height in the fixed frame, e.g. to turn the
     rim point a localizer publishes into the object's centre.
+
+    `cluster_radius` (m): instead of the median of all samples, use the median of
+    the largest group of samples within that distance of each other, so a few
+    detections of another object (e.g. the pitcher labelled as the cup) are
+    dropped instead of pulling the result toward it.
     """
 
-    def __init__(self, node, motion, topic, n, on_ready=None, dz=0.0):
+    def __init__(self, node, motion, topic, n, on_ready=None, dz=0.0, cluster_radius=None):
         self.node, self.motion, self.n, self.on_ready = node, motion, n, on_ready
         self.topic, self.dz = topic, float(dz)
+        self.cluster_radius = cluster_radius
         self.samples = []
         self.started = on_ready is None    # blocking mode: ignore messages until collect()
         self.skip = 0
@@ -450,10 +478,27 @@ class TargetSampler:
                             + [0.0, 0.0, self.dz])
         if len(self.samples) >= self.n:
             self.started = True
-            self.median = np.median(np.array(self.samples), axis=0)
+            self.median = self._result(np.array(self.samples))
             self.done.set()
             if self.on_ready is not None:
                 threading.Thread(target=self.on_ready, args=(self.median,), daemon=True).start()
+
+
+    def _result(self, pts):
+        if not self.cluster_radius:
+            return np.median(pts, axis=0)
+        # each sample's neighbours (horizontal distance); the sample with the most
+        # neighbours is the centre of the largest group
+        d = np.linalg.norm(pts[:, None, :2] - pts[None, :, :2], axis=2)
+        near = d <= self.cluster_radius
+        best = near[int(np.argmax(near.sum(axis=1)))]
+        if best.sum() < len(pts):
+            dropped = np.round(pts[~best], 3).tolist()
+            self.node.get_logger().warn(
+                f'{self.topic}: using {int(best.sum())}/{len(pts)} samples, dropped '
+                f'{len(pts) - int(best.sum())} more than {self.cluster_radius} m away '
+                f'(another object?): {dropped}')
+        return np.median(pts[best], axis=0)
 
 
 def refine_target(node, sampler, head_fixed, timeout, max_correction, what='target'):

@@ -26,6 +26,8 @@ OBJECTS = {
         'insert_depth': 0.02,
         'gripper_open': 0.4,                # joint_gripper_finger_left before grasping
         'carry_wrist': True,                # straighten + roll the wrist for steeping
+        'refine': True,                     # pregrasp re-aligns with the gripper camera
+        'retract_after': True,              # grasp pulls the arm in: head cam sees the cup
     },
     'pitcher': {
         'topic': 'milk_pitcher/position',   # rim centre
@@ -45,6 +47,8 @@ OBJECTS = {
         # (real Stretch finger range is about -0.38 .. 1.09)
         'gripper_open': 1.0,
         'carry_wrist': False,               # keep it upright: don't spill
+        'refine': False,                    # no gripper-camera re-alignment in pregrasp
+        'retract_after': False,
     },
 }
 

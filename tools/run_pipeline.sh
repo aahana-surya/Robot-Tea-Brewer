@@ -128,12 +128,13 @@ stage() {
 # stop the whole pipeline here if --until STAGE was reached
 until_check() { [[ $UNTIL == "$1" ]] && { echo "Done (--until $1)."; cleanup 0; }; }
 
-# scan NAME TOPIC [EXCLUDE_TOPIC] - full head sweep, then point at the best TOPIC detection.
+# scan NAME TOPIC [EXCLUDE_TOPIC] - head sweep, then point at the best TOPIC detection.
 # EXCLUDE_TOPIC: an object YOLO-World may confuse with the target (spots where it was
-# seen more often than the target are ignored)
+# seen more often than the target are ignored). That check needs head_scan's full
+# sweep (the quick mode stops at the first detection), so it is turned on with it.
 scan() {
   local excl=()
-  [[ -n "${3:-}" ]] && excl=(-p "exclude_topics:=[$3]")
+  [[ -n "${3:-}" ]] && excl=(-p "exclude_topics:=[$3]" -p full_sweep:=true)
   start "$1" head_scan --ros-args -p target_topic:="$2" "${excl[@]}"
   wait_for "$1" "Target localized" "Scan finished, target not found" 420
   case $? in 1) fail "$1" "$1" ;; 2) fail "$1 (timeout)" "$1" ;; esac

@@ -30,6 +30,9 @@ class CupTask(Node):
         d = self.declare_parameter
         d('cup_topic', 'cup/position')
         d('samples', 10)
+        # m: use only the largest group of cup samples this close together (drops
+        # occasional detections of the pitcher as the cup); 0 = plain median
+        d('cluster_radius', 0.05)
         d('execute', True)
         d('refine', refine)                     # re-measure with the gripper camera
         d('refine_topic', 'gripper/cup/position')
@@ -45,9 +48,11 @@ class CupTask(Node):
         """Call at the end of the subclass __init__: starts collecting cup samples."""
         g = self.g
         self.execute, self.refine = g('execute'), g('refine')
-        self.refiner = (TargetSampler(self, self.motion, g('refine_topic'), g('refine_samples'))
+        self.refiner = (TargetSampler(self, self.motion, g('refine_topic'), g('refine_samples'),
+                                      cluster_radius=g('cluster_radius'))
                         if self.refine else None)
-        self.sampler = TargetSampler(self, self.motion, g('cup_topic'), g('samples'), self._run)
+        self.sampler = TargetSampler(self, self.motion, g('cup_topic'), g('samples'), self._run,
+                                     cluster_radius=g('cluster_radius'))
         self.get_logger().info(
             f'Collecting {g("samples")} cup samples '
             f'({"EXECUTE" if self.execute else "DRY RUN"})...')

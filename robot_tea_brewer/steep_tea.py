@@ -2,10 +2,11 @@
 
 Reads the cup position from `cup/position` (yolo_world_localizer, centre of the
 cup axis at the rim), then:
-  1. goes above the cup (StretchMotion.go_above), with the lift raised before
-     the base moves so the bag clears the table (the wrist is left as `grasp`
-     set it: straight and rolled, see its `carry_*` parameters),
-  1b. (refine, default on) re-measures the cup with the GRIPPER camera, which is
+  1. goes above the cup, arriving `approach_up` higher than the steeping height
+     (lift raised before the base moves, so the bag clears the table and the
+     rim) and then lowering to it (the wrist is left as `grasp` set it: straight
+     and rolled, see its `carry_*` parameters),
+  1b. (refine, default OFF; `-p refine:=true`) re-measures the cup with the GRIPPER camera, which is
      now close to it, and moves again with that position. Needs a second
      localizer instance:
        ros2 run robot_tea_brewer yolo_world_localizer --ros-args \
@@ -26,6 +27,9 @@ cup axis at the rim), then:
      d. opens the gripper slowly (`release_open_time`) so the handle drops
         outside the cup and hangs against its outer wall,
      e. raises the empty gripper `retreat_up` straight up.
+  4. (end_retract, default on) retracts the arm to `end_retract_to` and lowers
+     the lift `end_down` at the same time, so the arm is out of the head camera's
+     view for the milk phase's scan.
 
 Height bookkeeping: the grasp center is placed `bag_drop + clearance` above the
 rim, i.e. the BOTTOM of the hanging bag sits `clearance` above the rim. Each dip
@@ -47,10 +51,11 @@ from robot_tea_brewer.stretch_motion import EXT_RANGE, LIFT_RANGE, run_node
 
 class SteepTea(CupTask):
     def __init__(self):
-        super().__init__('steep_tea')
+        super().__init__('steep_tea', refine=False)
         d = self.declare_parameter
         d('bag_drop', 0.12)       # m from grasp center down to the bottom of the bag
         d('clearance', 0.10)      # m, bag bottom above the rim while travelling
+        d('approach_up', 0.08)    # m higher while arriving over the cup, then lowered
         d('dip_depth', 0.07)      # m the lift lowers per dip
         d('dips', 3)
         d('dip_time', 1.5)        # s per down / up move
@@ -67,6 +72,9 @@ class SteepTea(CupTask):
         d('release_settle', 1.0)      # s to wait after opening, before moving away
         d('gripper_open', OBJECTS['tea_bag']['gripper_open'])   # as in grasp
         d('retreat_up', 0.08)         # m to raise the empty gripper afterwards
+        d('end_retract', True)        # arm in + lift down at the very end
+        d('end_retract_to', 0.0)      # m wrist_extension
+        d('end_down', 0.15)           # m to lower the lift while retracting
         g = self.g
         self.hover = g('bag_drop') + g('clearance')
         self.dip_depth, self.dips = g('dip_depth'), g('dips')
@@ -80,6 +88,13 @@ class SteepTea(CupTask):
 
     def cup_offset(self):
         return self.hover     # straight above the rim
+
+    def go_over_cup(self, cup_fixed):
+        """Arrive `approach_up` above the hover height (bag clear of the rim), then lower."""
+        m = self.motion
+        m.go_to(cup_fixed, self.hover + self.g('approach_up'), wrist=m.wrist(),
+                raise_before_drive=True)
+        return m.go_to(cup_fixed, self.hover, wrist=m.wrist())
 
     def steep(self):
         m = self.motion
@@ -158,6 +173,17 @@ class SteepTea(CupTask):
         if self.release:
             self.release_bag(cup_fixed)
             self.get_logger().info('DONE: bag released in the cup, handle outside.')
+        if self.g('end_retract'):
+            self.retract_end()
+
+    def retract_end(self):
+        """Arm in and lift down, out of the head camera's view for the next scan."""
+        g, m = self.g, self.motion
+        lift = max(m.joints['joint_lift'] - g('end_down'), LIFT_RANGE[0])
+        self.get_logger().info(f'Retracting the arm to {g("end_retract_to"):.2f} m, '
+                               f'lift down to {lift:.3f} m')
+        m.move_joints(['wrist_extension', 'joint_lift'], [g('end_retract_to'), lift],
+                      secs=g('release_time'), settle=True)
 
 
 def main(args=None):

@@ -24,8 +24,11 @@ so the fingers close along base y, ACROSS the handle:
      (if the fingertips touch the table first, closes from there),
   4. closes the gripper (it stalls on the handle), 5. lifts by `lift_height`,
   6. (carry_wrist, default on) straightens the wrist (`carry_pitch`, 0 = level) and
-     rolls it `carry_roll_delta` (-270 deg, i.e. the +90 pose the long way round) from the pregrasp roll, ready for `steep_tea`, which keeps the wrist
-     as it finds it.
+     rolls it `carry_roll_delta` (-90 deg) from the pregrasp roll, ready for `steep_tea`, which keeps the wrist
+     as it finds it,
+  7. (retract_after, default on for tea_bag) retracts the arm to `retract_to`
+     and lowers the lift `retract_down` at the same time, so the arm doesn't
+     block the head camera during the cup scan that follows.
 
 approach:=side - gripper level, for an upright object: sets the lift to grasp
 height while `standoff` short, extends straight in (`insert_depth` past the
@@ -84,11 +87,15 @@ class Grasp(Node):
         d('max_push', 0.02)          # m, max extra lift-down correction beyond the plan
         d('gripper_open', obj['gripper_open'])   # joint_gripper_finger_left (rad-ish units)
         d('gripper_close', -0.2)     # past contact -> squeezes the block
+        d('close_wait', 2.0)         # s (wall) to let the fingers close before moving on
         d('miss_margin', 0.01)       # closed within this of gripper_close = missed the block
         d('lift_height', obj.get('lift_height', 0.10))   # m to raise the object after grasping
+        d('retract_after', obj.get('retract_after', False))   # pull the arm in when done
+        d('retract_to', 0.0)         # m wrist_extension for retract_after
+        d('retract_down', 0.3)      # m to lower the lift while retracting
         d('carry_wrist', obj['carry_wrist'])   # after lifting, re-orient the wrist for steeping
         d('carry_pitch', 0.0)        # rad, level wrist
-        d('carry_roll_delta', -4.71) # rad, roll relative to the roll after pregrasp (-270 deg = same pose as +90, other way round)
+        d('carry_roll_delta', -1.57) # rad, roll relative to the roll after pregrasp (-90 deg)
         d('approach_secs', 4.0)
         d('z_tol', 0.01)             # m, max grasp-centre height error before closing
 
@@ -224,7 +231,11 @@ class Grasp(Node):
             err = np.array(self.plan(target_fixed)['goal_base']) - self.m.grasp_in_base()
             self.get_logger().info(f'Grasp-centre error before closing (m): {np.round(err, 3)}')
             # 4. close
-            self.m.move_joints([GRIPPER], [g('gripper_close')])
+            # the fingers stall on the object short of gripper_close, so neither the
+            # driver's goal (it waits for its ~10 s timeout) nor the settle check ever
+            # sees it arrive: stop waiting after close_wait, the grip stays commanded
+            self.m.move_joints([GRIPPER], [g('gripper_close')], settle=False,
+                               result_timeout=g('close_wait'))
             time.sleep(1.0)
             closed = self.m.joints.get(GRIPPER)
             grasped_at = self.m.to_fixed(self.m.grasp_in_base())   # where the object stands
@@ -248,6 +259,15 @@ class Grasp(Node):
                     'Carry wrist reached: pitch '
                     f'{self.m.joints["joint_wrist_pitch"]:.2f}, '
                     f'roll {self.m.joints["joint_wrist_roll"]:.2f}')
+            # 7. arm in, out of the head camera's view for the cup scan (before DONE:
+            # run_pipeline.sh starts the scan on that line)
+            if g('retract_after'):
+                lift_down = max(self.m.joints['joint_lift'] - g('retract_down'),
+                                LIFT_RANGE[0])
+                self.get_logger().info(f'Retracting the arm to {g("retract_to"):.2f} m, '
+                                       f'lift down to {lift_down:.3f} m')
+                self.m.move_joints(['wrist_extension', 'joint_lift'],
+                                   [g('retract_to'), lift_down], settle=True)
             self.get_logger().info(f'DONE. Block grasped and lifted (gripper {closed}).')
             # last: the next node (steep_tea / pour_milk) may start moving on this
             self.publish_grasped(grasped_at)

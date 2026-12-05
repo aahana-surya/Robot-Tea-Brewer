@@ -153,16 +153,15 @@ ros2 run robot_tea_brewer steep_tea --ros-args -p dips:=3 -p dip_depth:=0.12 -p 
 # dry run: -p execute:=false
 # real robot: add -p use_sim_time:=false
 ```
-`steep_tea` first goes above the cup using the head-camera position, then (`refine`,
-default on) re-measures the cup with the gripper camera and moves again. This needs a
+`steep_tea` goes above the cup using the head-camera position. Optionally (`refine`,
+default off, `-p refine:=true`) it then re-measures the cup with the gripper camera and moves again. This needs a
 second localizer in another terminal:
 ```bash
 ros2 run robot_tea_brewer yolo_world_localizer --ros-args -r __ns:=/gripper -p camera:=gripper
 ```
 If the gripper camera sees nothing within `refine_timeout`, or its position differs from
 the head estimate by more than `max_correction` (0.08 m), the head position is kept.
-Disable with `-p refine:=false`.
-The wrist orientation is no longer set here: `grasp` straightens it and rolls it `carry_roll_delta` (-270 deg, the same pose as +90 reached the other way round)
+The wrist orientation is no longer set here: `grasp` straightens it and rolls it `carry_roll_delta` (-90 deg)
 from the pregrasp roll after lifting the bag (`-p carry_wrist:=false` to skip, `carry_pitch`,
 `carry_roll_delta` to change), and `steep_tea` keeps it as it finds it.
 
@@ -255,7 +254,7 @@ Its pose comes from where the lip should end up at full tilt: `lip_dx` (2.5 cm) 
 axis, `lip_height` (5 cm) above the rim, which with `pour_angle` 2.0 rad (~115 deg) puts the
 pitcher axis ~4 cm from the cup axis and the grasp centre ~10 cm above the rim. It arrives
 `approach_up` (5 cm) higher and lowers, so it never drives across the cup at pour height.
-It then rolls the wrist slowly (`pour_steps` 8 steps over `pour_time` 8 s; no base or lift
+It then rolls the wrist in one slow, smooth move (`pour_time` 8 s; no base or lift
 motion), holds `pour_hold` (3 s), turns the pitcher upright and (`place_back`, default on)
 puts it back where `grasp` picked it up (`grasp/grasped`, so keep the grasp node running).
 The roll is checked for `clearance` to the cup before anything moves (also in the dry run).

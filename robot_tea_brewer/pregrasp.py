@@ -14,7 +14,7 @@ override with `-p tag_topic:=...`), shifted by `target_dz` to the object's centr
   3. moves the lift to the pregrasp height (arm still retracted),
   4. extends the arm until the gripper is `standoff` short of the object (side)
      or `hover` above it (top),
-  5. (refine, default on) re-measures the object with the GRIPPER camera, which is
+  5. (refine, default on for tea_bag, off for pitcher) re-measures the object with the GRIPPER camera, which is
      now close to it and sees it much larger than the head camera did, then
      repeats 2-4 with that position. Needs a second localizer instance:
        ros2 run robot_tea_brewer yolo_world_localizer --ros-args \
@@ -60,7 +60,7 @@ class Pregrasp(Node):
         d('side_z', obj['obj_height'] / 2 - obj['grasp_depth'])
         d('samples', 5)
         d('execute', True)
-        d('refine', True)                       # re-measure with the gripper camera
+        d('refine', obj['refine'])              # re-measure with the gripper camera
         d('refine_topic', 'gripper/' + obj['topic'])
         d('refine_samples', 5)
         d('refine_timeout', 30.0)               # s (wall) to wait for the gripper samples
