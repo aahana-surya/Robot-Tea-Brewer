@@ -19,14 +19,16 @@ Targets
           (centre of the pitcher axis at the rim, like the cup).
 
 Cup / pitcher position (`vessel_method`):
-  rim (default for the head camera): every depth pixel in the box becomes a 3D
-       point; the far background is dropped (`rim_depth_gate`), the rim height is
-       the top of the rest (95th percentile), and a circle of the known radius is
-       fitted to the points within `rim_band` of it (near side: top of the outer
-       wall, far side: top of the inner wall). Seen from above that ring is
-       visible all round, so the centre doesn't depend on where in the opening
-       the box centre happens to land. Falls back to `box` (with a warning) if
-       too few points or a bad fit (`rim_max_rms`).
+  table (default for the head camera): uses depth on the TABLE only - on the real
+       robot the depth camera often returns little or nothing on the cup and the
+       pitcher. The table height is the median of a strip of table just below the
+       box (`table_strip`). Then, through the box's centre column, the box's top
+       edge is the far rim edge (at table + vessel height, then `*_radius` back
+       toward the camera) and its bottom edge is where the near wall meets the
+       table (then `*_bottom_radius` away from the camera); the published rim
+       centre is the mean of the two. Errors in the box size cancel out; a box
+       shifted as a whole moves the point along the table. A frame with no table
+       depth under the box is skipped.
   box  (default for the gripper camera, which looks at the vessel from the side):
        depth at the box centre, pushed `*_radius` along the camera ray to the
        axis, raised `*_half_height` to the rim. From the steep head-camera view
@@ -129,8 +131,8 @@ class YoloWorldLocalizer(Node):
         d('model', 'yolov8s-worldv2.pt')
         d('device', '')
         d('rotate', rot)
-        # s between inferences; the head camera runs faster so head_scan waits less per waypoint
-        d('period', 0.5 if cam == 'head' else 2.0)
+        # secs between inferences;
+        d('period', 0.5)
         d('threads', 2)                       # torch CPU threads; keep few so the sim isn't starved
         d('imgsz', 640)                       # inference size; upscaling the 424x240 head cam further hurts
         d('block_prompt', 'orange I-shaped plastic handle')
@@ -145,7 +147,7 @@ class YoloWorldLocalizer(Node):
         # if YOLO finds no box, use the largest bright-orange blob in the whole image.
         # The handle is only ~25 x 10 px in the head camera - too small for YOLO-World.
         d('color_fallback', True)
-        d('cup_prompt', 'paper cup')
+        d('cup_prompt', 'white paper cup')
         d('cup_conf', 0.25)
         d('cup_radius', 0.045)                # m, to move from visible wall to cup axis
         d('cup_half_height', 0.05)            # m, to get the rim from the box centre
@@ -158,11 +160,13 @@ class YoloWorldLocalizer(Node):
         # boxes overlapping more than this are the same object: one target each. YOLO-World
         # also calls the pitcher a 'paper cup' (often with a higher score than the real cup)
         d('same_object_iou', 0.5)
-        d('vessel_method', 'rim' if cam == 'head' else 'box')   # see the docstring
-        d('rim_depth_gate', 0.25)   # m behind the nearest 5 % of the box -> background
-        d('rim_band', 0.012)        # m below the rim height that counts as the rim
-        d('rim_min_points', 15)
-        d('rim_max_rms', 0.015)     # m, circle-fit residual above this -> fall back to box
+        d('vessel_method', 'table' if cam == 'head' else 'box')   # see the docstring
+        # radius where the vessel stands on the table (table method; paper cups taper)
+        d('cup_bottom_radius', 0.032)
+        d('pitcher_bottom_radius', 0.04)
+        # px below the box's bottom edge (rotated frame): [first row, last row] of the
+        # table strip whose depth gives the table height
+        d('table_strip', [4, 14])
         d('self_filter', True)
         d('self_radius', 0.05)                # m from a robot segment -> treated as the robot
         # space-separated TF frame chains; each consecutive pair is one segment
@@ -194,10 +198,10 @@ class YoloWorldLocalizer(Node):
         self.vessels = {'cup': (g('cup_radius'), g('cup_half_height')),
                         'pitcher': (g('pitcher_radius'), g('pitcher_half_height'))}
         self.vessel_method = g('vessel_method')
-        if self.vessel_method not in ('rim', 'box'):
-            raise ValueError(f"vessel_method must be 'rim' or 'box', got {self.vessel_method!r}")
-        self.rim_gate, self.rim_band = g('rim_depth_gate'), g('rim_band')
-        self.rim_min_points, self.rim_max_rms = g('rim_min_points'), g('rim_max_rms')
+        if self.vessel_method not in ('table', 'box'):
+            raise ValueError(f"vessel_method must be 'table' or 'box', got {self.vessel_method!r}")
+        self.bottom_radius = {'cup': g('cup_bottom_radius'), 'pitcher': g('pitcher_bottom_radius')}
+        self.table_strip = [int(r) for r in g('table_strip')]
         self.block_hd = g('block_half_depth')
         self.block_drop = g('block_drop')
         self.hsv_lo = np.array(g('orange_hsv_lo'), np.uint8)
@@ -351,55 +355,63 @@ class YoloWorldLocalizer(Node):
         t, q = tf.transform.translation, tf.transform.rotation
         return quat_to_matrix(q.x, q.y, q.z, q.w), np.array([t.x, t.y, t.z])
 
-    def vessel_rim(self, box_rot, frame_wh, radius):
-        """Rim centre of an open vessel from the depth points in its box.
+    def vessel_table(self, key, box_rot, frame_wh):
+        """Rim centre of an open vessel from its box edges and the table height.
 
-        Returns (point in target_frame, number of rim points, fit rms) or a str
-        saying why it failed (the caller then falls back to the box-centre method).
+        Returns (point in target_frame, table height) or a str saying why it failed.
         """
         w, h = frame_wh
         x1, y1, x2, y2 = box_rot
         dh, dw = self.depth.shape[:2]
-        n = int(np.clip(max(x2 - x1, y2 - y1) * max(dw / w, dh / h), 10, 80))
-        gx, gy = np.meshgrid(np.linspace(x1, x2, n), np.linspace(y1, y2, n))
+        sx, sy = dw / w, dh / h
+        K = self.info.k
+        R, cam = self.camera_pose()
+
+        def ray(ur, vr):
+            """Unit-depth viewing ray (target_frame) through a rotated-frame pixel."""
+            u, v = rotated_to_original(ur, vr, self.rotate, w, h)
+            du, dv = np.asarray(u) * sx, np.asarray(v) * sy
+            return np.stack([(du - K[2]) / K[0], (dv - K[5]) / K[4], np.ones_like(du)], -1) @ R.T
+
+        # table height: median of the strip just below the box
+        rot_h = h if self.rotate in (0, 180) else w
+        r0, r1 = self.table_strip
+        rows = np.arange(int(y2) + r0, min(int(y2) + r1, rot_h - 1) + 1)
+        if rows.size == 0:
+            return 'box touches the bottom of the image (no table below it)'
+        gx, gy = np.meshgrid(np.linspace(x1, x2, 20), rows)
         u, v = rotated_to_original(gx.ravel(), gy.ravel(), self.rotate, w, h)
-        du = np.clip(np.round(np.asarray(u) * dw / w).astype(int), 0, dw - 1)
-        dv = np.clip(np.round(np.asarray(v) * dh / h).astype(int), 0, dh - 1)
-        du, dv = np.unique(np.stack([du, dv], 1), axis=0).T
+        du = np.clip(np.round(np.asarray(u) * sx).astype(int), 0, dw - 1)
+        dv = np.clip(np.round(np.asarray(v) * sy).astype(int), 0, dh - 1)
         z = self.depth[dv, du].astype(np.float64)
         if self.depth.dtype == np.uint16:      # millimetres
             z = z / 1000.0
         ok = np.isfinite(z) & (z > 0.05)
-        if ok.sum() < self.rim_min_points:
-            return f'only {int(ok.sum())} depth pixels in the box'
-        du, dv, z = du[ok], dv[ok], z[ok]
-        near = z < np.percentile(z, 5) + self.rim_gate      # drop the far background
-        du, dv, z = du[near], dv[near], z[near]
-        K = self.info.k
-        pc = np.stack([(du - K[2]) * z / K[0], (dv - K[5]) * z / K[4], z], 1)
-        R, cam = self.camera_pose()
-        pts = pc @ R.T + cam
-        z_rim = float(np.percentile(pts[:, 2], 95))
-        xy = pts[pts[:, 2] > z_rim - self.rim_band, :2]
-        if len(xy) < self.rim_min_points:
-            return f'only {len(xy)} rim points'
-        # circle of known radius (Gauss-Newton); start from the mean pushed away from
-        # the camera, since the near side of the ring tends to have more points
-        c = xy.mean(axis=0)
-        away = c - cam[:2]
-        c = c + 0.5 * radius * away / max(np.linalg.norm(away), 1e-6)
-        for _ in range(30):
-            diff = xy - c
-            dist = np.maximum(np.linalg.norm(diff, axis=1), 1e-6)
-            res = dist - radius
-            step = np.linalg.lstsq(-diff / dist[:, None], -res, rcond=None)[0]
-            c = c + step
-            if np.linalg.norm(step) < 1e-4:
-                break
-        rms = float(np.sqrt(np.mean((np.linalg.norm(xy - c, axis=1) - radius) ** 2)))
-        if not rms <= self.rim_max_rms:
-            return f'circle fit rms {rms:.3f} m > rim_max_rms {self.rim_max_rms}'
-        return np.array([c[0], c[1], z_rim]), len(xy), rms
+        if ok.sum() < 10:
+            return f'only {int(ok.sum())} depth pixels on the table below the box'
+        pts = ray(gx.ravel()[ok], gy.ravel()[ok]) * z[ok, None] + cam
+        z_table = float(np.median(pts[:, 2]))
+
+        radius, half_h = self.vessels[key]
+        cu = (x1 + x2) / 2
+
+        def on_plane(vr, zp):
+            d = ray(cu, vr)
+            if d[2] >= -1e-6 or zp >= cam[2]:
+                return None                    # ray doesn't come down to that height
+            return cam + d * (zp - cam[2]) / d[2]
+
+        far = on_plane(y1, z_table + 2 * half_h)     # top edge: far rim edge
+        near = on_plane(y2, z_table)                 # bottom edge: near wall on the table
+        if far is None or near is None:
+            return 'box edge rays do not reach the table'
+
+        def toward_camera(p, dist):
+            d = cam[:2] - p[:2]
+            return p[:2] + dist * d / max(np.linalg.norm(d), 1e-6)
+
+        c = (toward_camera(far, radius) + toward_camera(near, -self.bottom_radius[key])) / 2
+        return np.array([c[0], c[1], z_table + 2 * half_h]), z_table
 
     def robot_segments(self):
         """Robot body as [(a, b), ...] 3D segments in target_frame, from TF.
@@ -523,14 +535,12 @@ class YoloWorldLocalizer(Node):
                 extra = self.vessels[key][0]
             rim = None
             try:
-                if key in self.vessels and self.vessel_method == 'rim':
-                    rim = self.vessel_rim(box, (w, h), self.vessels[key][0])
+                if key in self.vessels and self.vessel_method == 'table':
+                    rim = self.vessel_table(key, box, (w, h))
                     if isinstance(rim, str):
-                        self.log(key, 'rim', f'{prompt!r}: rim fit failed ({rim}) - using '
-                                 'the box centre', 3.0, 'warn')
-                        rim = None
-                    else:
-                        src += f' rim n={rim[1]} rms={rim[2] * 1000:.0f}mm'
+                        self.log(key, 'table', f'{prompt!r}: {rim} - frame skipped', 3.0, 'warn')
+                        continue
+                    src += f' table_z={rim[1]:.3f}'
                 if rim is not None:
                     p = rim[0]
                 else:

@@ -17,6 +17,7 @@ The flow is the same for both:
 The last log line is `<node name> FINISHED.` on success or `<node name> aborted: ...`
 on failure (tools/run_pipeline.sh waits for these).
 """
+import numpy as np
 from rclpy.node import Node
 
 from robot_tea_brewer.stretch_motion import (
@@ -24,11 +25,13 @@ from robot_tea_brewer.stretch_motion import (
 
 
 class CupTask(Node):
-    def __init__(self, name, refine=True):
+    def __init__(self, name, refine=True, cup_correction=(0.0, 0.0, 0.0)):
         super().__init__(name, parameter_overrides=sim_time_overrides())
         declare_motion_parameters(self)
         d = self.declare_parameter
         d('cup_topic', 'cup/position')
+        # m, base_link axes, added to the head-camera cup estimate (its real-robot error)
+        d('cup_correction', list(cup_correction))
         d('samples', 10)
         # m: use only the largest group of cup samples this close together (drops
         # occasional detections of the pitcher as the cup); 0 = plain median
@@ -89,6 +92,14 @@ class CupTask(Node):
     def _run(self, cup_fixed):
         m, log = self.motion, self.get_logger()
         try:
+            m.wait_for_joints()
+            corr = np.asarray(self.g('cup_correction'), float)
+            if np.any(corr):
+                _, R = m.pose_in_fixed(fresh=True)
+                fixed = R @ corr
+                log.info(f'Cup correction {corr.round(3)} (base_link) = {fixed.round(3)} in '
+                         f'{m.fixed}: {np.round(cup_fixed, 3)} -> {np.round(cup_fixed + fixed, 3)}')
+                cup_fixed = cup_fixed + fixed
             log.info(f'Cup rim in {m.fixed}: {cup_fixed.round(3)}')
             m.wait_for_joints()
             self.prepare(cup_fixed)

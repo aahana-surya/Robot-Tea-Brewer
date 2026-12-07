@@ -28,6 +28,11 @@ mode. With `-p full_sweep:=true` it is more robust; it
      the head back at the waypoint that saw it most often.
   Steps 2-4 also run after each tilt row: if a row already found the target, the
   remaining rows are skipped.
+  With `confirm_topics` (e.g. gripper/milk_pitcher/position: the gripper camera
+  labels the pitcher reliably, the head camera often calls it a paper cup), the
+  gripper camera's detection decides between candidates (see `pick`). The base and
+  arm do not move during the scan, so all its detections count; it only helps if
+  the gripper camera can see the table from the arm's current pose.
 In both modes the next tilt row is only scanned if the target was not found in the
 rows before it.
 Then it logs 'Target localized ...' (tools/run_pipeline.sh waits for that), or
@@ -83,6 +88,10 @@ class HeadScan(Node):
         d('min_hits', 2)            # detections a group needs to count as the target
         # other localizer topics whose objects can be mistaken for the target
         d('exclude_topics', [''])
+        # full_sweep only: topics of another camera that reliably sees the target (same
+        # base_link frame), used to cross-check the head camera's candidates
+        d('confirm_topics', [''])
+        d('confirm_radius', 0.12)   # m, head vs gripper camera disagree by up to ~8 cm
 
         p = lambda n: self.get_parameter(n).value  # noqa: E731
         c, r, n = p('pan_center'), p('pan_range'), p('pan_steps')
@@ -97,7 +106,9 @@ class HeadScan(Node):
         self.radius, self.min_hits = p('cluster_radius'), p('min_hits')
         self.target = p('target_topic')
         self.hits = []          # (xyz, waypoint index) for the target
-        self.excluded = []      # xyz of other targets
+        self.excluded = []      # (xyz, waypoint index) of other targets
+        self.confirms = []      # xyz from confirm_topics
+        self.confirm_radius = p('confirm_radius')
         self.windows = []       # (t_start, t_end or None, waypoint index), wall time
         self.done = False
         self.i = 0
@@ -106,6 +117,9 @@ class HeadScan(Node):
         for t in p('exclude_topics'):
             if t:
                 self.create_subscription(PointStamped, t, self.on_excluded, 10)
+        for t in p('confirm_topics'):
+            if t:
+                self.create_subscription(PointStamped, t, self.on_confirm, 10)
         self.looks, self.seen = p('looks'), 0
         self.got_images = False     # localizer annotated images seen at all
         self.create_subscription(Image, p('annotated_topic'), self.on_image, 1)
@@ -155,25 +169,96 @@ class HeadScan(Node):
         self.send_head(pan, tilt, lambda _fut: self.finish(text))
 
     def on_excluded(self, msg):
-        if not self.done and self.window_of(self.stamp_s(msg)) is not None:
-            self.excluded.append(np.array([msg.point.x, msg.point.y, msg.point.z]))
+        idx = None if self.done else self.window_of(self.stamp_s(msg))
+        if idx is not None:
+            self.excluded.append((np.array([msg.point.x, msg.point.y, msg.point.z]), idx))
+
+    def on_confirm(self, msg):
+        if not self.done:
+            self.confirms.append(np.array([msg.point.x, msg.point.y, msg.point.z]))
 
     # ---------- result ----------
     def finish(self, text, warn=False):
         self.done = True
         (self.get_logger().warn if warn else self.get_logger().info)(text)
 
+    def confirmed_position(self):
+        """(mean, count) of the largest group of confirm_topics detections, or (None, 0)."""
+        if not self.confirms:
+            return None, 0
+        groups, means = cluster(self.confirms, self.radius)
+        k = max(range(len(groups)), key=lambda i: len(groups[i]))
+        return means[k], len(groups[k])
+
+    def waypoint_facing(self, xyz):
+        """First-row waypoint whose pan points closest to xyz (base_link, head ~ above
+        the base origin)."""
+        bearing = np.arctan2(xyz[1], xyz[0])
+        return min(range(self.row_len), key=lambda i: abs(self.waypoints[i][0] - bearing))
+
     def pick(self):
-        """Best (mean xyz, waypoint index, hits) or None."""
+        """Best (mean xyz, waypoint index, hits) or None.
+
+        With a confirm_topics detection (the gripper camera) at `conf`:
+          1. a head candidate within `confirm_radius` of it wins, even if the excluded
+             target was seen there more often or it has fewer than `min_hits`,
+          2. else, if the head camera saw only the excluded target (e.g. 'cup') near
+             it, that spot is taken: the head camera mislabeled the target,
+          3. else, if the confirm camera saw it at least `min_hits` times, its own
+             position is used and the head points the nearest waypoint at it (the head
+             camera may see it but fail to localize it, e.g. no table depth below it),
+          4. else the head camera's own best is used.
+        """
+        log = self.get_logger()
+        conf, n_conf = self.confirmed_position()
+        if conf is not None:
+            log.info(f'  confirm camera: target at {np.round(conf, 3)} '
+                     f'({n_conf} of {len(self.confirms)} detections)')
+        near_conf = (lambda x: conf is not None
+                     and np.linalg.norm(x - conf) <= self.confirm_radius)
+        confirmed, best = self.pick_from_head(near_conf)
+        if confirmed is not None:
+            return confirmed            # 1.
+        if conf is None:
+            return best
+        # 2. head camera never called it the target there; did it see the excluded one?
+        near = [(x, i) for x, i in self.excluded if near_conf(x)]
+        if not near:
+            if n_conf >= self.min_hits:     # 3.
+                idx = self.waypoint_facing(conf)
+                other = '' if best is None else f' (ignoring its {np.round(best[0], 3)})'
+                log.warn('  the head camera did not localize anything near the confirm '
+                         f'camera\'s position{other} - using the confirm camera\'s position')
+                return conf, idx, n_conf
+            if best is not None:            # 4.
+                log.warn(f'  the head camera saw nothing near the confirm camera\'s '
+                         f'position; using its own best {np.round(best[0], 3)}')
+            return best
+        views = [i for _x, i in near]
+        m = np.mean([x for x, _i in near], axis=0)
+        log.info(f'  head camera saw the excluded target {len(near)} times at '
+                 f'{np.round(m, 3)} (waypoints {sorted(set(views))}), where the confirm '
+                 'camera sees the target - taking it as the target (mislabeled)')
+        return m, max(set(views), key=views.count), len(near)
+
+    def pick_from_head(self, near_conf):
+        """(best group with near_conf(mean) True, best other group); each may be None."""
         log = self.get_logger()
         if not self.hits:
-            return None
+            return None, None
         pts = [h[0] for h in self.hits]
         groups, means = cluster(pts, self.radius)
-        best = None
+        best, best_confirmed = None, None
         for g, m in zip(groups, means):
-            n_other = sum(np.linalg.norm(e - m) <= self.radius for e in self.excluded)
             views = [self.hits[j][1] for j in g]
+            cand = (m, max(set(views), key=views.count), len(g))
+            if near_conf(m):
+                log.info(f'  candidate {np.round(m, 3)}: {len(g)} hits from waypoints '
+                         f'{sorted(set(views))} - confirmed by the confirm camera')
+                if best_confirmed is None or len(g) > best_confirmed[2]:
+                    best_confirmed = cand
+                continue
+            n_other = sum(np.linalg.norm(e - m) <= self.radius for e, _i in self.excluded)
             log.info(f'  candidate {np.round(m, 3)}: {len(g)} hits from waypoints '
                      f'{sorted(set(views))}, {n_other} hits of excluded targets there')
             if n_other > len(g):
@@ -182,8 +267,8 @@ class HeadScan(Node):
             if len(g) < self.min_hits:
                 continue
             if best is None or len(g) > best[2]:
-                best = (m, max(set(views), key=views.count), len(g))
-        return best
+                best = cand
+        return best_confirmed, best
 
     def conclude(self):
         best = self.pick()

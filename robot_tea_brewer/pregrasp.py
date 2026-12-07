@@ -22,7 +22,15 @@ override with `-p tag_topic:=...`), shifted by `target_dz` to the object's centr
      If the gripper camera reports nothing within `refine_timeout`, or a position
      more than `max_correction` from the head estimate (probably a wrong
      detection), the head-camera position is kept - or, with `refine_required`
-     (default on for the pitcher), pregrasp aborts.
+     (default on for the pitcher), pregrasp aborts. With `refine_trust_max` (pitcher:
+     0.35 m) corrections up to that far are accepted: the gripper camera is then
+     trusted over the head camera, and the arm is pulled in before moving there.
+
+`cross_check` (default on for the pitcher): before moving, the gripper camera (from
+wherever the arm is) is also asked where the object is. If it sees it more than
+`max_correction` from the head camera's position, or the head camera reports nothing
+within `head_timeout` (e.g. it calls the pitcher a paper cup), the gripper camera's
+position is used. If the gripper camera sees nothing, the head position is used.
 
 When done it publishes the target (fixed frame, latched) on `pregrasp/target`;
 the `grasp` node waits for that message before picking the object up.
@@ -30,6 +38,8 @@ the `grasp` node waits for that message before picking the object up.
 DRY RUN with `-p execute:=false`: prints the plan and does not move.
 Needs the base in navigation mode (the node calls /switch_to_navigation_mode).
 """
+import threading
+
 import numpy as np
 from geometry_msgs.msg import PointStamped
 from rclpy.node import Node
@@ -67,6 +77,13 @@ class Pregrasp(Node):
         d('refine_timeout', 30.0)               # s (wall) to wait for the gripper samples
         d('max_correction', obj.get('max_correction', 0.08))  # m, larger -> distrust the gripper camera
         d('refine_required', obj.get('refine_required', False))  # abort if the refine fails
+        # m, accept gripper-camera corrections up to this far (> max_correction); 0 = off
+        d('refine_trust_max', obj.get('refine_trust_max', 0.0))
+        # check the head position against the gripper camera before moving
+        d('cross_check', obj.get('cross_check', False))
+        d('cross_check_samples', 3)
+        d('cross_check_timeout', 15.0)          # s (wall) for the gripper samples
+        d('head_timeout', 30.0)                 # s without head samples -> gripper camera
         g = lambda n: self.get_parameter(n).value  # noqa: E731
         self.execute, self.approach = g('execute'), g('approach')
         arm_axis = np.asarray(g('arm_axis'), float)
@@ -86,22 +103,73 @@ class Pregrasp(Node):
         dz = g('target_dz')
         self.refiner = (TargetSampler(self, self.motion, g('refine_topic'), g('refine_samples'),
                                       dz=dz) if self.refine else None)
-        self.sampler = TargetSampler(self, self.motion, g('tag_topic'), g('samples'), self.run,
-                                     dz=dz)
+        self.cross_check = g('cross_check')
         self.get_logger().info(
             f'Collecting {g("samples")} target samples '
             f'({"EXECUTE" if self.execute else "DRY RUN"})...')
+        if not self.cross_check:
+            self.sampler = TargetSampler(self, self.motion, g('tag_topic'), g('samples'),
+                                         self.run, dz=dz)
+            return
+        self.sampler = TargetSampler(self, self.motion, g('tag_topic'), g('samples'), dz=dz)
+        self.checker = TargetSampler(self, self.motion, g('refine_topic'),
+                                     g('cross_check_samples'), dz=dz)
+        threading.Thread(target=self.start_cross_checked, daemon=True).start()
+
+    def start_cross_checked(self):
+        """Head-camera target, checked against the gripper camera; then run()."""
+        g = lambda n: self.get_parameter(n).value  # noqa: E731
+        log = self.get_logger()
+        head = self.sampler.collect(timeout=g('head_timeout'), skip=0)
+        if head is None:
+            log.warn(f'No head-camera target within {g("head_timeout")} s - asking the '
+                     'gripper camera')
+        else:
+            log.info(f'Head camera: {np.round(head, 3)}; cross-checking with the gripper '
+                     f'camera ({self.checker.topic})...')
+        grip = self.checker.collect(timeout=g('cross_check_timeout'), skip=0)
+        if grip is None:
+            if head is None:
+                log.error('Pregrasp aborted: neither camera reports the object.')
+                return
+            log.info('Gripper camera does not see it from here - using the head camera.')
+            self.run(head)
+            return
+        if head is None:
+            log.warn(f'Using the gripper camera\'s position {np.round(grip, 3)}.')
+            self.run(grip)
+            return
+        diff = np.linalg.norm(grip - head)
+        if diff > self.max_corr:
+            log.warn(f'Gripper camera sees it at {np.round(grip, 3)}, {diff * 100:.1f} cm from '
+                     'the head camera (probably another object there) - using the gripper '
+                     'camera.')
+            self.run(grip)
+            return
+        log.info(f'Gripper camera agrees ({diff * 100:.1f} cm) - using the head camera.')
+        self.run(head)
 
     def refine_target(self, head_fixed, err):
         """Re-measure with the gripper camera and move again; returns (target, err)."""
         new = refine_target(self, self.refiner, head_fixed, self.refine_timeout,
-                            self.max_corr, 'object')
+                            self.max_corr, 'object',
+                            max_trusted=self.get_parameter('refine_trust_max').value)
         if new is None:
             if self.get_parameter('refine_required').value:
                 raise RuntimeError('gripper-camera refine failed and refine_required is set - '
                                    'not grasping at the head-camera estimate')
             return head_fixed, err
-        return new, self.motion.go_to(new, self.offset, wrist=self.wrist)
+        if np.linalg.norm(new - head_fixed) <= self.max_corr:
+            return new, self.motion.go_to(new, self.offset, wrist=self.wrist)
+        # a trusted large correction: pull the arm in before moving (side approach lowers
+        # the lift next to the table), then re-measure from the new pose
+        err = self.motion.go_to(new, self.offset, wrist=self.wrist,
+                                retract_first=(self.approach == 'side'))
+        again = refine_target(self, self.refiner, new, self.refine_timeout,
+                              self.max_corr, 'object')
+        if again is None:
+            return new, err
+        return again, self.motion.go_to(again, self.offset, wrist=self.wrist)
 
     def publish_target(self, tag_fixed):
         out = PointStamped()

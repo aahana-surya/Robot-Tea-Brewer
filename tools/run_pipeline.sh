@@ -49,7 +49,7 @@ if [[ $REAL == 1 ]]; then
 else
   LOC_ARGS=(); SIM_ARGS=()
 fi
-# pour_milk's cup_correction is the real head camera's error: off in the sim
+# steep_tea's / pour_milk's cup_correction is the real head camera's error: off in the sim
 POUR_ARGS=(); [[ $REAL == 1 ]] || POUR_ARGS=(-p "cup_correction:=[0.0,0.0,0.0]")
 
 LOGDIR="$WS/log/pipeline/$(date +%Y-%m-%d_%H-%M-%S)"
@@ -128,14 +128,16 @@ stage() {
 # stop the whole pipeline here if --until STAGE was reached
 until_check() { [[ $UNTIL == "$1" ]] && { echo "Done (--until $1)."; cleanup 0; }; }
 
-# scan NAME TOPIC [EXCLUDE_TOPIC] - head sweep, then point at the best TOPIC detection.
+# scan NAME TOPIC [EXCLUDE_TOPIC [HEAD_SCAN_ARGS...]] - head sweep, then point at the best
+# TOPIC detection.
 # EXCLUDE_TOPIC: an object YOLO-World may confuse with the target (spots where it was
 # seen more often than the target are ignored). That check needs head_scan's full
 # sweep (the quick mode stops at the first detection), so it is turned on with it.
+# HEAD_SCAN_ARGS: extra head_scan parameters (-p name:=value ...).
 scan() {
   local excl=()
   [[ -n "${3:-}" ]] && excl=(-p "exclude_topics:=[$3]" -p full_sweep:=true)
-  start "$1" head_scan --ros-args -p target_topic:="$2" "${excl[@]}"
+  start "$1" head_scan --ros-args -p target_topic:="$2" "${excl[@]}" "${@:4}"
   wait_for "$1" "Target localized" "Scan finished, target not found" 420
   case $? in 1) fail "$1" "$1" ;; 2) fail "$1 (timeout)" "$1" ;; esac
   stop "$1"
@@ -145,7 +147,10 @@ scan() {
 phase() {
   local ph="$1" obj="$2" topic="$3" cup_node="$4" what="$5" excl="${6:-}"
   stage "$ph 1/5 head_scan (looking for the $what)"
-  scan "${ph}_scan" "$topic" "$excl"
+  local scan_args=()
+  # the gripper camera labels the pitcher reliably: cross-check the head camera with it
+  [[ $obj == pitcher ]] && scan_args=(-p "confirm_topics:=[gripper/$topic]")
+  scan "${ph}_scan" "$topic" "$excl" "${scan_args[@]}"
   until_check scan
 
   stage "$ph 2/5 pregrasp ($what)"
@@ -165,11 +170,17 @@ phase() {
   until_check grasp
 
   stage "$ph 4/5 head_scan (looking for the cup)"
-  scan "${ph}_scan_cup" cup/position milk_pitcher/position
+  # cross-check the cup with the gripper camera too - only while it holds the tea bag:
+  # holding the pitcher, the gripper camera would see the held pitcher up close (and may
+  # call it a cup), and the head camera's pitcher detections there would be taken as
+  # the mislabeled cup
+  local cup_args=()
+  [[ $obj == tea_bag ]] && cup_args=(-p "confirm_topics:=[gripper/cup/position]")
+  scan "${ph}_scan_cup" cup/position milk_pitcher/position "${cup_args[@]}"
 
   stage "$ph 5/5 $cup_node"
   local extra=()
-  [[ $cup_node == pour_milk ]] && extra=("${POUR_ARGS[@]}")
+  [[ $cup_node == pour_milk || $cup_node == steep_tea ]] && extra=("${POUR_ARGS[@]}")
   start "${ph}_${cup_node}" "$cup_node" --ros-args "${SIM_ARGS[@]}" "${extra[@]}"
   # wait for the node's very last line: steep_tea logs 'DONE steeping' BEFORE it
   # releases the bag, pour_milk pours and then puts the pitcher back

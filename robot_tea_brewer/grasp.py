@@ -26,7 +26,7 @@ so the fingers close along base y, ACROSS the handle:
   6. (carry_wrist, default on) straightens the wrist (`carry_pitch`, 0 = level) and
      rolls it `carry_roll_delta` (-90 deg) from the pregrasp roll, ready for `steep_tea`, which keeps the wrist
      as it finds it,
-  7. (retract_after, default on for tea_bag) retracts the arm to `retract_to`
+  7. (retract_after, default on for both objects) retracts the arm to `retract_to`
      and lowers the lift `retract_down` at the same time, so the arm doesn't
      block the head camera during the cup scan that follows.
 
@@ -92,7 +92,7 @@ class Grasp(Node):
         d('lift_height', obj.get('lift_height', 0.10))   # m to raise the object after grasping
         d('retract_after', obj.get('retract_after', False))   # pull the arm in when done
         d('retract_to', 0.0)         # m wrist_extension for retract_after
-        d('retract_down', 0.2)      # m to lower the lift while retracting
+        d('retract_down', obj.get('retract_down', 0.2))    # m to lower the lift while retracting
         d('carry_wrist', obj['carry_wrist'])   # after lifting, re-orient the wrist for steeping
         d('carry_pitch', 0.0)        # rad, level wrist
         d('carry_roll_delta', -1.57) # rad, roll relative to the roll after pregrasp (-90 deg)

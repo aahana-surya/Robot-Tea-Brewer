@@ -101,10 +101,9 @@ def min_clearance(path, lip_r, lip_h, body_r, height, cup_r):
 
 class PourMilk(CupTask):
     def __init__(self):
-        super().__init__('pour_milk', refine=False)
+        super().__init__('pour_milk', refine=False, cup_correction=(0.02, -0.08, -0.08))
         d = self.declare_parameter
         p = OBJECTS['pitcher']
-        d('cup_correction', [-0.03, -0.01, 0.0])   # m, base_link, added to the head estimate
         d('pour_side', 'left')        # left | right | auto | front | back (see docstring)
         d('approach_up', 0.05)        # m higher while driving past / away from the cup
         d('pour_angle', 2.0)          # rad of tilt (~115 deg); more = pitcher closer to the cup
@@ -139,25 +138,6 @@ class PourMilk(CupTask):
     def on_grasped(self, msg):
         self.grasped = (msg.header.frame_id,
                         np.array([msg.point.x, msg.point.y, msg.point.z]))
-
-    def _run(self, cup_fixed):
-        """Add cup_correction (base_link axes) to the head-camera cup estimate."""
-        corr = np.asarray(self.g('cup_correction'), float)
-        if np.any(corr):
-            try:
-                self.motion.wait_for_joints()
-                _, R = self.motion.pose_in_fixed(fresh=True)
-                fixed = R @ corr
-                self.get_logger().info(
-                    f'Cup correction {corr.round(3)} (base_link) = {fixed.round(3)} in '
-                    f'{self.motion.fixed}: {np.round(cup_fixed, 3)} -> '
-                    f'{np.round(cup_fixed + fixed, 3)}')
-                cup_fixed = cup_fixed + fixed
-            except Exception as e:
-                self.get_logger().error(f'pour_milk aborted: cup correction failed: {e}')
-                self.motion.stop()
-                return
-        super()._run(cup_fixed)
 
     # ---- geometry ----
     def offset(self, u, z):

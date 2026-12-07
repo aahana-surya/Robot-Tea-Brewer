@@ -509,11 +509,15 @@ class TargetSampler:
         return np.median(pts[best], axis=0)
 
 
-def refine_target(node, sampler, head_fixed, timeout, max_correction, what='target'):
+def refine_target(node, sampler, head_fixed, timeout, max_correction, what='target',
+                  max_trusted=0.0):
     """Re-measure with `sampler` (gripper camera); returns the new position or None.
 
     None (keep the head-camera estimate) when nothing arrives within `timeout` s or
     the new position is more than `max_correction` m away (probably a wrong detection).
+    `max_trusted` (m, 0 = off): corrections between `max_correction` and this are
+    accepted anyway - for objects the gripper camera labels more reliably than the head
+    camera (the head camera may have localized another object).
     """
     log = node.get_logger()
     log.info(f'Refining the {what} with the gripper camera ({sampler.topic}, '
@@ -527,6 +531,11 @@ def refine_target(node, sampler, head_fixed, timeout, max_correction, what='targ
     log.info(f'Gripper camera: {np.round(new, 3)}, correction {np.round(corr, 3)} '
              f'({np.linalg.norm(corr) * 100:.1f} cm)')
     if np.linalg.norm(corr) > max_correction:
+        if np.linalg.norm(corr) <= max_trusted:
+            log.warn(f'Correction larger than max_correction={max_correction} m, but within '
+                     f'max_trusted={max_trusted} m - trusting the gripper camera (the head '
+                     f'camera probably localized another object).')
+            return new
         log.warn(f'Correction larger than max_correction={max_correction} m - probably a '
                  'wrong detection; keeping the head-camera position.')
         return None

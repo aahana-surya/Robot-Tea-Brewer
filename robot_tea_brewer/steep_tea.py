@@ -51,7 +51,7 @@ from robot_tea_brewer.stretch_motion import EXT_RANGE, LIFT_RANGE, run_node
 
 class SteepTea(CupTask):
     def __init__(self):
-        super().__init__('steep_tea', refine=False)
+        super().__init__('steep_tea', refine=False, cup_correction=(0.02, -0.04, 0.0))
         d = self.declare_parameter
         d('bag_drop', 0.12)       # m from grasp center down to the bottom of the bag
         d('clearance', 0.10)      # m, bag bottom above the rim while travelling

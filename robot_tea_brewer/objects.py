@@ -49,6 +49,8 @@ OBJECTS = {
         # (real Stretch finger range is about -0.38 .. 1.09)
         'gripper_open': 1.0,
         'carry_wrist': False,               # keep it upright: don't spill
+        'retract_after': True,              # arm in after lifting: head cam sees the cup
+        'retract_down': 0.0,                # keep the lift up: the pitcher is held just above the table
         # pregrasp re-measures with the gripper camera, height included
         'refine': True,
         # head-camera error measured on the robot: ~8.3 cm (2.8, 3.9, 6.7 cm), more
@@ -57,7 +59,12 @@ OBJECTS = {
         # no gripper-camera fix -> abort rather than grasp at the head-camera height
         # (with grasp_depth at mid-height, that would put the wrist into the table)
         'refine_required': True,
-        'retract_after': False,
+        # the gripper camera labels the pitcher reliably, the head camera often calls it
+        # a paper cup (or the cup a pitcher): pregrasp checks the head position against
+        # the gripper camera before moving, and the refine accepts corrections up to
+        # this far (beyond max_correction) instead of rejecting them
+        'cross_check': True,
+        'refine_trust_max': 0.35,
     },
 }
 
