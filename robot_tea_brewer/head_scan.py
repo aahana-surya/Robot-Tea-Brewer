@@ -12,9 +12,10 @@ That is fast but trusts a single detection, and YOLO-World sometimes gives the
 wrong label (e.g. the paper cup reported as the milk pitcher when the pitcher
 itself is not in view); `exclude_topics` and `min_hits` are not used in this
 mode. With `-p full_sweep:=true` it is more robust; it
-  1. visits every waypoint and waits there until the localizer has finished
-     `looks` detection cycles on images taken after the head stopped (counted on
-     its annotated image, published once per cycle with the camera image's stamp;
+  1. visits the waypoints row by row (one row per tilt) and waits at each until
+     the localizer has finished `looks` detection cycles on images taken after the
+     head stopped (counted on its annotated image, published once per cycle with the
+     camera image's stamp;
      at most `max_dwell` s). This adapts to the localizer's speed - in the sim with
      both localizers on the CPU a cycle can take ~9 s instead of `period` 2 s.
      Detections whose image stamp lies in that window count for the waypoint,
@@ -25,6 +26,10 @@ mode. With `-p full_sweep:=true` it is more robust; it
      the other object,
   4. picks the group with the most detections (at least `min_hits`) and points
      the head back at the waypoint that saw it most often.
+  Steps 2-4 also run after each tilt row: if a row already found the target, the
+  remaining rows are skipped.
+In both modes the next tilt row is only scanned if the target was not found in the
+rows before it.
 Then it logs 'Target localized ...' (tools/run_pipeline.sh waits for that), or
 'Scan finished, target not found.' Both modes end with these messages.
 """
@@ -64,8 +69,10 @@ class HeadScan(Node):
         d('action_name', '/stretch_controller/follow_joint_trajectory')
         d('pan_center', -1.57)       # rad; 0 = straight ahead, negative = right (table side)
         d('pan_range', 0.7)         # sweep +/- this much
-        d('pan_steps', 7)
-        d('tilts', [-0.8, -1.0])    # rad; more negative = looks further down
+        d('pan_steps', 4)
+        # rad, one pan row each, in order; more negative = looks further down. A row is
+        # only scanned if the rows before it did not find the target.
+        d('tilts', [-0.8, -0.4])
         d('move_time', 2.0)         # s per move
         d('dwell', 3.0)             # s per waypoint when no annotated images arrive
         d('annotated_topic', 'yolo_world/annotated_image')   # one per localizer cycle
@@ -80,6 +87,7 @@ class HeadScan(Node):
         p = lambda n: self.get_parameter(n).value  # noqa: E731
         c, r, n = p('pan_center'), p('pan_range'), p('pan_steps')
         pans = [c - r + 2 * r * i / (n - 1) for i in range(n)]
+        self.row_len = n            # waypoints per tilt row
         self.waypoints = []
         for k, tilt in enumerate(p('tilts')):
             row = pans if k % 2 == 0 else pans[::-1]  # zig-zag
@@ -214,6 +222,13 @@ class HeadScan(Node):
         if self.i >= len(self.waypoints):
             self.conclude()
             return
+        if self.full_sweep and self.i % self.row_len == 0 and self.i > 0:
+            # a tilt row is finished: skip the remaining rows if it found the target
+            self.get_logger().info(f'Tilt row {self.i // self.row_len} done, checking hits:')
+            if self.pick() is not None:
+                self.conclude()
+                return
+            self.get_logger().info('  not found yet - trying the next tilt')
         pan, tilt = self.waypoints[self.i]
         self.i += 1
         self.send_head(pan, tilt, self.on_arrived)

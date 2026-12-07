@@ -74,7 +74,7 @@ class SteepTea(CupTask):
         d('retreat_up', 0.08)         # m to raise the empty gripper afterwards
         d('end_retract', True)        # arm in + lift down at the very end
         d('end_retract_to', 0.0)      # m wrist_extension
-        d('end_down', 0.15)           # m to lower the lift while retracting
+        d('end_down', 0.1)           # m to lower the lift while retracting
         g = self.g
         self.hover = g('bag_drop') + g('clearance')
         self.dip_depth, self.dips = g('dip_depth'), g('dips')

@@ -116,7 +116,7 @@ class PourMilk(CupTask):
         d('pour_roll_sign', -1.0)     # roll sign that tilts the top toward base +x
         # pitcher / cup geometry (12 oz pitcher, sim paper cup)
         d('lip_r', 0.039)             # m, lip (rim edge toward the cup) from the pitcher axis
-        d('lip_h', 0.035)             # m, rim above the grasp centre (grasp ~3.5 cm below it)
+        d('lip_h', p['grasp_depth'])  # m, rim above the grasp centre (= grasp's grasp_depth)
         d('pitcher_radius', 0.042)    # m, belly
         d('pitcher_height', p['obj_height'])
         d('cup_radius', 0.045)

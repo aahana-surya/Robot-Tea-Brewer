@@ -38,16 +38,25 @@ OBJECTS = {
         'standoff': 0.10,                   # fingertips ~6 cm clear of the wall
         'obj_width': 0.08,
         'obj_height': 0.089,
-        # grasp height: larger = lower. pregrasp arrives at this height too (side_z
-        # is derived from it), so this is the one value to tune.
-        'grasp_depth': -0.035,               # 3.5 cm below the rim
+        # grasp centre below the rim: larger = lower. pregrasp arrives at this height
+        # too (side_z is derived from it), and pour_milk's lip_h defaults to it.
+        # Half the height = the middle of the body; only right with the gripper-camera
+        # refine (the head camera alone puts the pitcher ~6.7 cm too low).
+        'grasp_depth': 0.0445,
         'lift_height': 0.11,                # m to raise it after grasping (clear the table)
         'insert_depth': 0.0,                # fingertips (= grasp centre) on the axis
         # wider than the tea bag: 0.4 left the fingers too close to the 80 mm body
         # (real Stretch finger range is about -0.38 .. 1.09)
         'gripper_open': 1.0,
         'carry_wrist': False,               # keep it upright: don't spill
-        'refine': False,                    # no gripper-camera re-alignment in pregrasp
+        # pregrasp re-measures with the gripper camera, height included
+        'refine': True,
+        # head-camera error measured on the robot: ~8.3 cm (2.8, 3.9, 6.7 cm), more
+        # than the default 0.08 m that would reject the correction
+        'max_correction': 0.12,
+        # no gripper-camera fix -> abort rather than grasp at the head-camera height
+        # (with grasp_depth at mid-height, that would put the wrist into the table)
+        'refine_required': True,
         'retract_after': False,
     },
 }

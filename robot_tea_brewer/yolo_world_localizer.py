@@ -18,7 +18,29 @@ Targets
   pitcher: stainless-steel milk pitcher, published on `milk_pitcher/position`
           (centre of the pitcher axis at the rim, like the cup).
 
+Cup / pitcher position (`vessel_method`):
+  rim (default for the head camera): every depth pixel in the box becomes a 3D
+       point; the far background is dropped (`rim_depth_gate`), the rim height is
+       the top of the rest (95th percentile), and a circle of the known radius is
+       fitted to the points within `rim_band` of it (near side: top of the outer
+       wall, far side: top of the inner wall). Seen from above that ring is
+       visible all round, so the centre doesn't depend on where in the opening
+       the box centre happens to land. Falls back to `box` (with a warning) if
+       too few points or a bad fit (`rim_max_rms`).
+  box  (default for the gripper camera, which looks at the vessel from the side):
+       depth at the box centre, pushed `*_radius` along the camera ray to the
+       axis, raised `*_half_height` to the rim. From the steep head-camera view
+       this lands low and too far out by several cm, and varies from run to run.
+
 Also publishes annotated images on `yolo_world/annotated_image`.
+
+Self filter (`self_filter`, default on): a detection whose 3D point lies within
+`self_radius` of the robot's own arm / wrist / gripper is dropped, so the localizer
+never reports a part of the robot as a target. The robot's pose comes from TF
+(robot_state_publisher), not from the ArUco stickers: `self_chains` lists chains of
+TF frames, and each chain is treated as line segments between consecutive frames.
+Frames missing from TF are skipped. Keep `self_radius` below pregrasp's `hover`
+(0.10 m), or the gripper camera drops the real block while hovering above it.
 
 Camera: `-p camera:=head` (default, D435i, mounted sideways) or `-p camera:=gripper`
 (D405 on the wrist; the block is far bigger in this view once the arm is near it).
@@ -107,7 +129,8 @@ class YoloWorldLocalizer(Node):
         d('model', 'yolov8s-worldv2.pt')
         d('device', '')
         d('rotate', rot)
-        d('period', 2.0)                      # s between inferences (CPU friendly)
+        # s between inferences; the head camera runs faster so head_scan waits less per waypoint
+        d('period', 0.5 if cam == 'head' else 2.0)
         d('threads', 2)                       # torch CPU threads; keep few so the sim isn't starved
         d('imgsz', 640)                       # inference size; upscaling the 424x240 head cam further hurts
         d('block_prompt', 'orange I-shaped plastic handle')
@@ -135,6 +158,21 @@ class YoloWorldLocalizer(Node):
         # boxes overlapping more than this are the same object: one target each. YOLO-World
         # also calls the pitcher a 'paper cup' (often with a higher score than the real cup)
         d('same_object_iou', 0.5)
+        d('vessel_method', 'rim' if cam == 'head' else 'box')   # see the docstring
+        d('rim_depth_gate', 0.25)   # m behind the nearest 5 % of the box -> background
+        d('rim_band', 0.012)        # m below the rim height that counts as the rim
+        d('rim_min_points', 15)
+        d('rim_max_rms', 0.015)     # m, circle-fit residual above this -> fall back to box
+        d('self_filter', True)
+        d('self_radius', 0.05)                # m from a robot segment -> treated as the robot
+        # space-separated TF frame chains; each consecutive pair is one segment
+        d('self_chains', [
+            'link_lift link_arm_l4 link_arm_l3 link_arm_l2 link_arm_l1 link_arm_l0 '
+            'link_wrist_yaw link_wrist_pitch link_wrist_roll link_gripper_s3_body '
+            'link_grasp_center',
+            'link_grasp_center link_gripper_fingertip_left',
+            'link_grasp_center link_gripper_fingertip_right',
+        ])
         d('show', False)
         # Deproject in the COLOR image's frame. The pixels come from the color image
         # and the sim renders depth from the color camera's viewpoint (aligned), but
@@ -155,6 +193,11 @@ class YoloWorldLocalizer(Node):
         # open-top containers: (radius, half height) to go from the visible wall to the rim centre
         self.vessels = {'cup': (g('cup_radius'), g('cup_half_height')),
                         'pitcher': (g('pitcher_radius'), g('pitcher_half_height'))}
+        self.vessel_method = g('vessel_method')
+        if self.vessel_method not in ('rim', 'box'):
+            raise ValueError(f"vessel_method must be 'rim' or 'box', got {self.vessel_method!r}")
+        self.rim_gate, self.rim_band = g('rim_depth_gate'), g('rim_band')
+        self.rim_min_points, self.rim_max_rms = g('rim_min_points'), g('rim_max_rms')
         self.block_hd = g('block_half_depth')
         self.block_drop = g('block_drop')
         self.hsv_lo = np.array(g('orange_hsv_lo'), np.uint8)
@@ -163,6 +206,9 @@ class YoloWorldLocalizer(Node):
         self.color_fallback = g('color_fallback')
         self.imgsz = int(g('imgsz'))
         self.same_iou = g('same_object_iou')
+        self.self_filter = g('self_filter')
+        self.self_radius = g('self_radius')
+        self.self_chains = [c.split() for c in g('self_chains') if c.strip()]
 
         self.keys = list(self.cfg)            # class index i <-> self.keys[i]
         self.classes = [self.cfg[k][0] for k in self.keys] + list(g('distractors'))
@@ -287,12 +333,8 @@ class YoloWorldLocalizer(Node):
             z += extra_depth                       # surface -> object axis
         K = self.info.k
         p_cam = deproject(du, dv, z, K[0], K[4], K[2], K[5])
-        tf = self.tf_buffer.lookup_transform(
-            self.target, (self.color_frame if self.use_color_frame and self.color_frame
-                          else self.depth_frame), Time(), Duration(seconds=0.5))
-        t, q = tf.transform.translation, tf.transform.rotation
-        cam = np.array([t.x, t.y, t.z])
-        p = quat_to_matrix(q.x, q.y, q.z, q.w) @ p_cam + cam
+        R, cam = self.camera_pose()
+        p = R @ p_cam + cam
         if horizontal and extra_depth:
             d = p - cam
             d[2] = 0.0
@@ -300,6 +342,94 @@ class YoloWorldLocalizer(Node):
             if n > 1e-6:
                 p = p + extra_depth * d / n
         return p
+
+    def camera_pose(self):
+        """(R, t) of the camera optical frame in target_frame."""
+        tf = self.tf_buffer.lookup_transform(
+            self.target, (self.color_frame if self.use_color_frame and self.color_frame
+                          else self.depth_frame), Time(), Duration(seconds=0.5))
+        t, q = tf.transform.translation, tf.transform.rotation
+        return quat_to_matrix(q.x, q.y, q.z, q.w), np.array([t.x, t.y, t.z])
+
+    def vessel_rim(self, box_rot, frame_wh, radius):
+        """Rim centre of an open vessel from the depth points in its box.
+
+        Returns (point in target_frame, number of rim points, fit rms) or a str
+        saying why it failed (the caller then falls back to the box-centre method).
+        """
+        w, h = frame_wh
+        x1, y1, x2, y2 = box_rot
+        dh, dw = self.depth.shape[:2]
+        n = int(np.clip(max(x2 - x1, y2 - y1) * max(dw / w, dh / h), 10, 80))
+        gx, gy = np.meshgrid(np.linspace(x1, x2, n), np.linspace(y1, y2, n))
+        u, v = rotated_to_original(gx.ravel(), gy.ravel(), self.rotate, w, h)
+        du = np.clip(np.round(np.asarray(u) * dw / w).astype(int), 0, dw - 1)
+        dv = np.clip(np.round(np.asarray(v) * dh / h).astype(int), 0, dh - 1)
+        du, dv = np.unique(np.stack([du, dv], 1), axis=0).T
+        z = self.depth[dv, du].astype(np.float64)
+        if self.depth.dtype == np.uint16:      # millimetres
+            z = z / 1000.0
+        ok = np.isfinite(z) & (z > 0.05)
+        if ok.sum() < self.rim_min_points:
+            return f'only {int(ok.sum())} depth pixels in the box'
+        du, dv, z = du[ok], dv[ok], z[ok]
+        near = z < np.percentile(z, 5) + self.rim_gate      # drop the far background
+        du, dv, z = du[near], dv[near], z[near]
+        K = self.info.k
+        pc = np.stack([(du - K[2]) * z / K[0], (dv - K[5]) * z / K[4], z], 1)
+        R, cam = self.camera_pose()
+        pts = pc @ R.T + cam
+        z_rim = float(np.percentile(pts[:, 2], 95))
+        xy = pts[pts[:, 2] > z_rim - self.rim_band, :2]
+        if len(xy) < self.rim_min_points:
+            return f'only {len(xy)} rim points'
+        # circle of known radius (Gauss-Newton); start from the mean pushed away from
+        # the camera, since the near side of the ring tends to have more points
+        c = xy.mean(axis=0)
+        away = c - cam[:2]
+        c = c + 0.5 * radius * away / max(np.linalg.norm(away), 1e-6)
+        for _ in range(30):
+            diff = xy - c
+            dist = np.maximum(np.linalg.norm(diff, axis=1), 1e-6)
+            res = dist - radius
+            step = np.linalg.lstsq(-diff / dist[:, None], -res, rcond=None)[0]
+            c = c + step
+            if np.linalg.norm(step) < 1e-4:
+                break
+        rms = float(np.sqrt(np.mean((np.linalg.norm(xy - c, axis=1) - radius) ** 2)))
+        if not rms <= self.rim_max_rms:
+            return f'circle fit rms {rms:.3f} m > rim_max_rms {self.rim_max_rms}'
+        return np.array([c[0], c[1], z_rim]), len(xy), rms
+
+    def robot_segments(self):
+        """Robot body as [(a, b), ...] 3D segments in target_frame, from TF.
+
+        Frames that TF can't resolve are skipped (the chain joins the remaining
+        frames), so a sim/robot without e.g. link_gripper_s3_body still works.
+        """
+        pos, missing = {}, []
+        for f in {f for c in self.self_chains for f in c}:
+            try:
+                t = self.tf_buffer.lookup_transform(
+                    self.target, f, Time(), Duration(seconds=0.05)).transform.translation
+                pos[f] = np.array([t.x, t.y, t.z])
+            except Exception:  # tf2 raises several exception types
+                missing.append(f)
+        if missing:
+            self.log('self', 'tf', f'self filter: no TF for {sorted(missing)}', 30.0, 'warn')
+        segs = []
+        for chain in self.self_chains:
+            pts = [pos[f] for f in chain if f in pos]
+            segs += list(zip(pts, pts[1:])) if len(pts) > 1 else [(q, q) for q in pts]
+        return segs
+
+    @staticmethod
+    def segment_distance(p, a, b):
+        """Distance from point p to segment a-b."""
+        ab = b - a
+        n = float(ab @ ab)
+        s = 0.0 if n < 1e-12 else float(np.clip((p - a) @ ab / n, 0.0, 1.0))
+        return float(np.linalg.norm(p - (a + s * ab)))
 
     def assign(self, res, top_k=4):
         """Pick at most one box per target, never the same object for two targets.
@@ -365,6 +495,7 @@ class YoloWorldLocalizer(Node):
         # frame is always BGR here (converted above), whatever the source encoding
         annotated = img.copy()
         picked = self.assign(res)
+        segs = self.robot_segments() if self.self_filter else []
         for key in self.keys:
             prompt = self.cfg[key][0]
             if picked[key] is not None:
@@ -390,20 +521,42 @@ class YoloWorldLocalizer(Node):
                     cv2.circle(annotated, (int(uv[0]), int(uv[1])), 4, (0, 0, 255), -1)
             else:
                 extra = self.vessels[key][0]
+            rim = None
             try:
-                z_cam = self.orange_depth(img, box, (w, h)) if key == 'block' else None
-                p = self.locate(box, (w, h), extra, uv, horizontal=(key == 'block'),
-                                z_cam=z_cam)
+                if key in self.vessels and self.vessel_method == 'rim':
+                    rim = self.vessel_rim(box, (w, h), self.vessels[key][0])
+                    if isinstance(rim, str):
+                        self.log(key, 'rim', f'{prompt!r}: rim fit failed ({rim}) - using '
+                                 'the box centre', 3.0, 'warn')
+                        rim = None
+                    else:
+                        src += f' rim n={rim[1]} rms={rim[2] * 1000:.0f}mm'
+                if rim is not None:
+                    p = rim[0]
+                else:
+                    z_cam = self.orange_depth(img, box, (w, h)) if key == 'block' else None
+                    p = self.locate(box, (w, h), extra, uv, horizontal=(key == 'block'),
+                                    z_cam=z_cam)
             except Exception as e:  # tf2 raises several exception types
                 self.log(key, 'tf', f'TF lookup failed: {e}', 2.0, 'warn')
                 continue
             if p is None:
                 self.log(key, 'depth', f'no valid depth for {prompt!r}', 2.0, 'warn')
                 continue
-            if key in self.vessels:
+            if rim is not None:
+                pass                               # already the rim centre
+            elif key in self.vessels:
                 p[2] += self.vessels[key][1]       # box centre is mid-height; use rim
             else:
                 p[2] -= self.block_drop            # top face -> centre of a flat object
+            if segs and (dist := min(self.segment_distance(p, a, b) for a, b in segs)) \
+                    < self.self_radius:
+                cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 0, 255), 2)
+                cv2.putText(annotated, 'robot', (x1, min(y2 + 12, annotated.shape[0] - 2)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 255), 1)
+                self.log(key, 'self', f'{prompt!r} {src} is {dist:.3f} m from the robot '
+                         f'(< self_radius {self.self_radius}) - ignored', 2.0, 'warn')
+                continue
             out = PointStamped()
             out.header.frame_id = self.target
             out.header.stamp = msg.header.stamp

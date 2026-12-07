@@ -6,7 +6,7 @@
 tea_bag: the orange tea-bag handle lying flat on the table, long axis
 along base x. It is gripped at its neck: 14 mm wide (y) x 14 mm thick (z)
 (`obj_width` / `obj_height`), centre `grasp_depth` below its top face.
-pitcher: gripped from the side around the body, 4.5 cm below the rim, and kept
+pitcher: gripped from the side around the body at mid-height (`grasp_depth`), kept
 upright (no carry roll).
 
 When done (lifted, wrist in carry pose) it publishes where the grasp centre was
@@ -92,7 +92,7 @@ class Grasp(Node):
         d('lift_height', obj.get('lift_height', 0.10))   # m to raise the object after grasping
         d('retract_after', obj.get('retract_after', False))   # pull the arm in when done
         d('retract_to', 0.0)         # m wrist_extension for retract_after
-        d('retract_down', 0.3)      # m to lower the lift while retracting
+        d('retract_down', 0.2)      # m to lower the lift while retracting
         d('carry_wrist', obj['carry_wrist'])   # after lifting, re-orient the wrist for steeping
         d('carry_pitch', 0.0)        # rad, level wrist
         d('carry_roll_delta', -1.57) # rad, roll relative to the roll after pregrasp (-90 deg)

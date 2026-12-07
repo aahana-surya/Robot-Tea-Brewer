@@ -14,14 +14,15 @@ override with `-p tag_topic:=...`), shifted by `target_dz` to the object's centr
   3. moves the lift to the pregrasp height (arm still retracted),
   4. extends the arm until the gripper is `standoff` short of the object (side)
      or `hover` above it (top),
-  5. (refine, default on for tea_bag, off for pitcher) re-measures the object with the GRIPPER camera, which is
+  5. (refine, default on) re-measures the object with the GRIPPER camera, which is
      now close to it and sees it much larger than the head camera did, then
      repeats 2-4 with that position. Needs a second localizer instance:
        ros2 run robot_tea_brewer yolo_world_localizer --ros-args \
            -r __ns:=/gripper -p camera:=gripper
      If the gripper camera reports nothing within `refine_timeout`, or a position
      more than `max_correction` from the head estimate (probably a wrong
-     detection), the head-camera position is kept.
+     detection), the head-camera position is kept - or, with `refine_required`
+     (default on for the pitcher), pregrasp aborts.
 
 When done it publishes the target (fixed frame, latched) on `pregrasp/target`;
 the `grasp` node waits for that message before picking the object up.
@@ -64,7 +65,8 @@ class Pregrasp(Node):
         d('refine_topic', 'gripper/' + obj['topic'])
         d('refine_samples', 5)
         d('refine_timeout', 30.0)               # s (wall) to wait for the gripper samples
-        d('max_correction', 0.08)               # m, larger -> distrust the gripper camera
+        d('max_correction', obj.get('max_correction', 0.08))  # m, larger -> distrust the gripper camera
+        d('refine_required', obj.get('refine_required', False))  # abort if the refine fails
         g = lambda n: self.get_parameter(n).value  # noqa: E731
         self.execute, self.approach = g('execute'), g('approach')
         arm_axis = np.asarray(g('arm_axis'), float)
@@ -95,6 +97,9 @@ class Pregrasp(Node):
         new = refine_target(self, self.refiner, head_fixed, self.refine_timeout,
                             self.max_corr, 'object')
         if new is None:
+            if self.get_parameter('refine_required').value:
+                raise RuntimeError('gripper-camera refine failed and refine_required is set - '
+                                   'not grasping at the head-camera estimate')
             return head_fixed, err
         return new, self.motion.go_to(new, self.offset, wrist=self.wrist)
 

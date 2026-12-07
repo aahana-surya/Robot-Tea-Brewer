@@ -148,12 +148,20 @@ class StretchMotion:
         """ROS time in s (sim time when run with -p use_sim_time:=true)."""
         return self.node.get_clock().now().nanoseconds * 1e-9
 
-    def wait_for_joints(self, timeout=5.0):
+    def wait_for_joints(self, timeout=5.0, tf_timeout=10.0):
         t0 = time.monotonic()
         while not self.joints and time.monotonic() - t0 < timeout:
             time.sleep(0.1)
         if not self.joints:
             raise RuntimeError('no /stretch/joint_states yet')
+        # a node that just started has an empty TF buffer; the latched target can
+        # arrive before the robot's frames do (lookups then fail with "does not exist")
+        t0 = time.monotonic()
+        while not self.tf_buffer.can_transform(self.base_frame, self.grasp_frame, Time()):
+            if time.monotonic() - t0 > tf_timeout:
+                raise RuntimeError(f'no TF {self.base_frame}<-{self.grasp_frame} after '
+                                   f'{tf_timeout:.0f} s (robot_state_publisher running?)')
+            time.sleep(0.1)
 
     def mark_settled(self):
         self.settle_ns = self.js_ns

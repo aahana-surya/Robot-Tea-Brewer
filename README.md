@@ -123,8 +123,9 @@ ros2 topic echo /milk_pitcher/position   # milk pitcher rim centre (also /cup/po
 `yolo_world_localizer`:
 - `camera` - `head` (default) or `gripper`.
 - `show` - `true` opens an OpenCV window with the detections.
-- `period` - seconds between detections (default 2.0); raise it for the gripper
-  instance (e.g. `3.0`) if the robot's CPU struggles with two models.
+- `period` - seconds between detections (default 0.5 for the head camera, 2.0 for the
+  gripper camera); raise them (e.g. `-p period:=2.0` / `3.0`) if the robot's CPU struggles
+  with two models.
 - `orange_hsv_lo` / `orange_hsv_hi` - orange color thresholds (tuned on the sim);
   relax e.g. `-p orange_hsv_lo:="[5, 120, 100]"` if the handle is missed in real lighting.
 
