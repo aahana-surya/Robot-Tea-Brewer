@@ -3,7 +3,8 @@
 Used by steep_tea (tea bag: dip, release) and pour_milk (pitcher: tilt, put back).
 The flow is the same for both:
   1. collect `samples` cup positions from `cup_topic` (yolo_world_localizer, centre
-     of the cup axis at the rim), then
+     of the cup axis at the rim) and add `cup_correction` (base_link, the real head
+     camera's error; default per subclass, [0, 0, 0] turns it off), then
   2. prepare(cup)            - subclass hook (e.g. pick the pour side), then on a
      DRY RUN (-p execute:=false) log dry_run_text() and stop, otherwise
   3. go_over_cup(cup)        - grasp centre to cup + cup_offset() (base_link), with

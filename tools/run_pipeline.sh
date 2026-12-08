@@ -5,7 +5,8 @@
 #         milk = pitcher   (object:=pitcher) -> pour_milk
 #
 # Usage: tools/run_pipeline.sh [--real] [--only tea|milk] [--until STAGE] [--show] [--loc-logs]
-#   --real        real robot (localizer platform:=robot, use_sim_time:=false)
+#   --real        real robot (localizer platform:=robot, use_sim_time:=false, keep the
+#                 steep_tea / pour_milk cup_correction; without it that is zeroed)
 #   --only PHASE  run just one phase (default: tea, then milk)
 #   --until STG   stop after scan|pregrasp|grasp|cup of the FIRST phase that runs
 #                 (steep / pour = cup; default: everything)

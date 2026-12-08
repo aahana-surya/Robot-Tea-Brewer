@@ -1,7 +1,9 @@
 """ROS 2 node: carry the (already gripped) tea bag over the cup and steep it.
 
 Reads the cup position from `cup/position` (yolo_world_localizer, centre of the
-cup axis at the rim), then:
+cup axis at the rim), adds `cup_correction` (base_link, default [0.02, -0.04, 0.0] m:
+the real head camera's error; `-p cup_correction:=[0.0,0.0,0.0]` in the sim, which
+tools/run_pipeline.sh does unless --real), then:
   1. goes above the cup, arriving `approach_up` higher than the steeping height
      (lift raised before the base moves, so the bag clears the table and the
      rim) and then lowering to it (the wrist is left as `grasp` set it: straight

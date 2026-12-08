@@ -17,7 +17,7 @@ mode. With `-p full_sweep:=true` it is more robust; it
      head stopped (counted on its annotated image, published once per cycle with the
      camera image's stamp;
      at most `max_dwell` s). This adapts to the localizer's speed - in the sim with
-     both localizers on the CPU a cycle can take ~9 s instead of `period` 2 s.
+     both localizers on the CPU a cycle can take ~9 s instead of `period` 0.5 s.
      Detections whose image stamp lies in that window count for the waypoint,
   2. groups the detections by position (`cluster_radius`; base_link, the base
      does not move during a scan),

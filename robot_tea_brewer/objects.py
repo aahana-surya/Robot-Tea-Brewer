@@ -8,8 +8,10 @@ individually (e.g. `-p object:=pitcher -p standoff:=0.12`).
             then carried with the wrist straightened for steep_tea.
   pitcher : 12 oz stainless milk pitcher (76 mm mouth, ~80 mm belly, 89 mm tall).
             Gripped from the side (wrist level, fingers closing along base x)
-            around the body, `grasp_depth` below the rim, and carried upright
-            (no carry roll) for pour_milk. Its handle must not point toward the
+            around the body at mid-height (`grasp_depth` below the rim), and
+            carried upright (no carry roll) for pour_milk. pregrasp cross-checks
+            the head camera with the gripper camera and requires the
+            gripper-camera refine (the head camera alone is ~8 cm off). Its handle must not point toward the
             robot or along base x (a finger would hit it): in the sim scene it
             points away from the robot.
 """

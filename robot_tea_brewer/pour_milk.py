@@ -32,16 +32,15 @@ body, wrist level, fingers closing along base x, pitcher upright). Then:
      holding the pitcher.
 
 Geometry (pitcher in the u-z plane, u = horizontal toward the cup): the lip is
-`lip_r` from the pitcher axis and `lip_h` above the grasp centre. Defaults
-(2.0 rad, lip 2.5 cm from the cup axis, 5 cm above the rim): pitcher axis ~4.1 cm
-from the cup axis, grasp centre ~10 cm above the rim; the lowest point of the
-pitcher stays ~3 cm above the rim while it tilts.
-cup_correction: on the real robot the head camera puts objects too far out, too
-low and a bit back in x. In three pregrasp runs the gripper camera saw the
-pitcher +[2.2..3.3, 3.6..4.2, 6.6..6.9] cm from the head estimate (base_link: x
-forward, y toward the robot, z up); the default is their mean. The gripper
-camera can't see the cup past the pitcher, so it's applied here instead
-(`-p cup_correction:=[0.0,0.0,0.0]` to turn off, e.g. in the sim).
+`lip_r` from the pitcher axis and `lip_h` above the grasp centre (`lip_h` defaults
+to the pitcher's `grasp_depth`, 4.45 cm). Defaults (2.0 rad, lip 2.5 cm from the
+cup axis, 15 cm above the rim): pitcher axis ~4.9 cm from the cup axis, grasp
+centre ~20 cm above the rim.
+cup_correction (base_link: x forward, y toward the robot, z up; default
+[0.02, -0.08, -0.08] m, tuned on the real robot): the real head camera's error on
+the cup position. The gripper camera can't see the cup past the pitcher, so it's
+applied here instead of a refine (`-p cup_correction:=[0.0,0.0,0.0]` to turn off,
+e.g. in the sim; tools/run_pipeline.sh does that unless --real).
 No refine by default: with the pitcher in the gripper the gripper camera mostly
 sees the pitcher, not the cup (`-p refine:=true` to try anyway).
 
