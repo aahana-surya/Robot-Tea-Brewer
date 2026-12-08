@@ -123,11 +123,20 @@ ros2 topic echo /milk_pitcher/position   # milk pitcher rim centre (also /cup/po
 `yolo_world_localizer`:
 - `camera` - `head` (default) or `gripper`.
 - `show` - `true` opens an OpenCV window with the detections.
-- `period` - seconds between detections (default 0.5 for the head camera, 2.0 for the
-  gripper camera); raise them (e.g. `-p period:=2.0` / `3.0`) if the robot's CPU struggles
-  with two models.
+- `period` - seconds between detections (default 0.5 for both cameras); raise it
+  (e.g. `-p period:=2.0` / `3.0`) if the robot's CPU struggles with two models.
 - `orange_hsv_lo` / `orange_hsv_hi` - orange color thresholds (tuned on the sim);
   relax e.g. `-p orange_hsv_lo:="[5, 120, 100]"` if the handle is missed in real lighting.
+- `cup_prompt` - YOLO-World prompt for the cup (default `white paper cup`).
+- `vessel_method` - how the cup / pitcher rim centre is computed: `table` (default for
+  the head camera) uses only depth on the table just below the box (`table_strip`, px
+  rows `[4, 14]`) plus the box's top/bottom edges, because the real depth camera often
+  returns little depth on the cup and pitcher; `box` (default for the gripper camera)
+  uses the depth at the box centre. `cup_bottom_radius` / `pitcher_bottom_radius`
+  (0.032 / 0.04 m) are the radii where they stand on the table.
+- `self_filter` - drop detections within `self_radius` (0.05 m) of the robot's own arm /
+  wrist / gripper (from TF, frames in `self_chains`). Keep `self_radius` below
+  pregrasp's `hover` (0.10 m).
 
 `pregrasp`:
 - `execute` - `false` prints the plan without moving.
@@ -137,7 +146,17 @@ ros2 topic echo /milk_pitcher/position   # milk pitcher rim centre (also /cup/po
 - `refine_samples` / `refine_timeout` - gripper detections to average (default 5) and
   s to wait for them (default 30). On timeout the head-camera position is kept.
 - `max_correction` - m; a gripper-camera position further than this from the head one
-  is treated as a wrong detection and ignored (default 0.08).
+  is treated as a wrong detection and ignored (default 0.08; 0.12 for the pitcher,
+  whose measured head-camera error on the robot is ~8.3 cm).
+- `refine_required` - abort instead of grasping at the head-camera position if the
+  gripper-camera refine fails (default off; on for the pitcher).
+- `refine_trust_max` - m; gripper-camera corrections between `max_correction` and this
+  are accepted anyway, pulling the arm in first and re-measuring (default 0 = off; 0.35
+  for the pitcher).
+- `cross_check` - before moving, also ask the gripper camera (from wherever the arm is)
+  where the object is; if it disagrees by more than `max_correction`, or the head
+  camera reports nothing within `head_timeout` (30 s), its position is used (default
+  off; on for the pitcher). `cross_check_samples` / `cross_check_timeout`: 3 / 15 s.
 - `x_tol`, `drive_tries` - base alignment tolerance (m, default 0.01) and correction
   rounds (default 3).
 - `base_speed` / `min_speed` - top base speed and the slowest speed near the goal
@@ -145,6 +164,11 @@ ros2 topic echo /milk_pitcher/position   # milk pitcher rim centre (also /cup/po
 
 `grasp`:
 - `execute` - `false` prints the plan without moving.
+- `retract_after` - after lifting, pull the arm in to `retract_to` (0 m) and lower the
+  lift `retract_down` so the arm doesn't block the head camera's cup scan (on for both
+  objects; `retract_down` 0.2 m for the tea bag, 0 for the pitcher, which is held just
+  above the table).
+- `lift_height` - m to raise the object after grasping (0.10 tea bag, 0.11 pitcher).
 
 ### Steep the tea bag (bag already in the gripper)
 After the yolo_world terminals above (the cup must be visible; use head_scan with
@@ -165,6 +189,10 @@ the head estimate by more than `max_correction` (0.08 m), the head position is k
 The wrist orientation is no longer set here: `grasp` straightens it and rolls it `carry_roll_delta` (-90 deg)
 from the pregrasp roll after lifting the bag (`-p carry_wrist:=false` to skip, `carry_pitch`,
 `carry_roll_delta` to change), and `steep_tea` keeps it as it finds it.
+The head-camera cup position is shifted by `cup_correction` (base_link, default
+[0.02, -0.04, 0.0] m, the real head camera's error). In the sim pass
+`-p cup_correction:=[0.0,0.0,0.0]`. At the very end (`end_retract`) the arm retracts to
+`end_retract_to` (0 m) while the lift lowers `end_down` (0.1 m).
 
 ### Run the whole pipeline with one script
 `tools/run_pipeline.sh` starts the nodes in order from a single terminal, so you don't
@@ -186,7 +214,7 @@ above). Make sure no old copies of these nodes are still running.
 
 | Flag | Effect |
 |---|---|
-| `--real` | Real-robot settings: `platform:=robot` on the localizers, `use_sim_time:=false` on `pregrasp`, `grasp`, `steep_tea`, `pour_milk` |
+| `--real` | Real-robot settings: `platform:=robot` on the localizers, `use_sim_time:=false` on `pregrasp`, `grasp`, `steep_tea`, `pour_milk`, and keeps the default `cup_correction` of `steep_tea` / `pour_milk` (without `--real` it is set to `[0.0,0.0,0.0]`) |
 | `--only PHASE` | Run just `tea` or `milk` (default: `tea`, then `milk`) |
 | `--until STAGE` | Stop after `scan`, `pregrasp`, `grasp` or `cup` (`steep` / `pour` also work) of the first phase that runs (default: everything) |
 | `--show` | Open the OpenCV detection windows of the localizers |
@@ -224,6 +252,14 @@ Notes:
   that mode the pitcher scan ignores spots where the cup was seen more often, and the
   cup scans ignore spots where the pitcher was (the `exclude_topics` the script passes
   are only used with `full_sweep:=true`).
+- `head_scan` sweeps `pan_steps` (4) pans of +/- `pan_range` (0.7 rad) around
+  `pan_center` (-1.57) per tilt row, `tilts` [-0.8, -0.4] in that order; the next row is
+  only scanned if the rows before it did not find the target.
+- The script passes `confirm_topics` to the pitcher scan (`gripper/milk_pitcher/position`)
+  and to the tea phase's cup scan (`gripper/cup/position`): the gripper camera's
+  detection decides between the head camera's candidates (within `confirm_radius`,
+  0.12 m), since the head camera often calls the pitcher a paper cup. It isn't used for
+  the milk phase's cup scan, where the gripper camera would see the held pitcher.
 - Stage timeouts (420 s for the scans: a scan waits for two localizer cycles per waypoint, 300 s for pregrasp / grasp, 400 s for the cup
   step) are set in the `wait_for` calls in the script.
 After the last dip, `steep_tea` (`release`, default on; `-p release:=false` to keep holding
@@ -239,7 +275,9 @@ against the cup wall instead of the string bending over the rim.
 
 ### Pour milk (milk pitcher)
 Same pregrasp / grasp steps as the tea bag, with `-p object:=pitcher` (side grasp around
-the body, 4.5 cm below the rim, wrist level, pitcher kept upright and lifted 15 cm; see `objects.py`), then
+the body at mid-height, `grasp_depth` 4.45 cm below the rim, wrist level, pitcher kept
+upright and lifted 11 cm; pregrasp cross-checks the head camera with the gripper camera
+and requires the gripper-camera refine; see `objects.py` and the `pregrasp` parameters above), then
 `pour_milk` instead of `steep_tea`. Run with the yolo_world terminals above (the head
 localizer publishes `milk_pitcher/position`; `head_scan --ros-args -p
 target_topic:=milk_pitcher/position` to look for it):
@@ -252,16 +290,17 @@ ros2 run robot_tea_brewer pour_milk          # start once the pitcher is lifted
 `pour_milk` brings the pitcher beside the cup, on the cup's +x side (`pour_side:=left`,
 left of the cup as seen from the robot looking out along its arm; `right` / `auto` also work).
 Its pose comes from where the lip should end up at full tilt: `lip_dx` (2.5 cm) from the cup
-axis, `lip_height` (5 cm) above the rim, which with `pour_angle` 2.0 rad (~115 deg) puts the
-pitcher axis ~4 cm from the cup axis and the grasp centre ~10 cm above the rim. It arrives
+axis, `lip_height` (15 cm) above the rim, which with `pour_angle` 2.0 rad (~115 deg) and
+`lip_h` = the pitcher's `grasp_depth` (4.45 cm) puts the pitcher axis ~5 cm from the cup
+axis and the grasp centre ~20 cm above the rim. It arrives
 `approach_up` (5 cm) higher and lowers, so it never drives across the cup at pour height.
 It then rolls the wrist in one slow, smooth move (`pour_time` 8 s; no base or lift
 motion), holds `pour_hold` (3 s), turns the pitcher upright and (`place_back`, default on)
 puts it back where `grasp` picked it up (`grasp/grasped`, so keep the grasp node running).
 The roll is checked for `clearance` to the cup before anything moves (also in the dry run).
 The head-camera cup position is shifted by `cup_correction` (base_link, default
-[0.027, 0.038, 0.068] m: the real head camera reads objects too far out and too low, measured
-against the gripper camera). In the sim pass `-p cup_correction:=[0.0,0.0,0.0]`.
+[0.02, -0.08, -0.08] m, tuned on the real robot). In the sim pass
+`-p cup_correction:=[0.0,0.0,0.0]` (`run_pipeline.sh` does this unless `--real`).
 The pitcher's handle must not face the robot or point along base x (a finger would hit
 it). In the sim scene it faces away from the robot, so the pour goes over the side of the
 rim, not the spout.
